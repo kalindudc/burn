@@ -53,7 +53,7 @@ interface FileState {
 }
 
 export interface AntigravityOptions {
-  /** Burn's price overrides, used as fallback when models.dev has no rate for the model. */
+  /** Burn's price overrides, which take precedence over models.dev, like Claude and Codex. */
   prices?: PriceOverrides;
 }
 
@@ -105,7 +105,18 @@ function lookupInProvider(provider: unknown, candidates: readonly string[]): Cat
   return null;
 }
 
-function catalogRatesOf(catalog: unknown, model: string): CatalogRates | null {
+export function catalogRatesOf(
+  catalog: unknown,
+  model: string,
+  cache: Map<string, CatalogRates | null>,
+): CatalogRates | null {
+  if (cache.has(model)) return cache.get(model) ?? null;
+  const result = computeCatalogRates(catalog, model);
+  cache.set(model, result);
+  return result;
+}
+
+function computeCatalogRates(catalog: unknown, model: string): CatalogRates | null {
   if (!isRecord(catalog)) return null;
   const stripped = stripEffortSuffix(model);
   const candidates = stripped !== model ? [stripped, model] : [model];
@@ -136,20 +147,25 @@ function priceRowToCost(price: PriceRow, row: Extract<ParsedRow, { kind: "assist
   return listCost(price, { input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite }, { tiers: true });
 }
 
-function toEntry(row: ParsedRow, catalog: unknown, overrides: PriceOverrides): EntryLike {
+function toEntry(
+  row: ParsedRow,
+  catalog: unknown,
+  overrides: PriceOverrides,
+  ratesCache: Map<string, CatalogRates | null>,
+): EntryLike {
   if (row.kind === "user") {
     return { type: "message", timestamp: row.timestamp, message: { role: "user", content: row.content } } as EntryLike;
   }
-  const catalogRates = catalogRatesOf(catalog, row.model);
   let cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   let estimated = false;
-  if (catalogRates !== null) {
-    cost = priceFromCatalog(catalogRates, row);
+  const override = priceOf(overrides, row.model);
+  if (override !== null) {
+    cost = priceRowToCost(override, row);
     estimated = true;
   } else {
-    const override = priceOf(overrides, row.model);
-    if (override !== null) {
-      cost = priceRowToCost(override, row);
+    const catalogRates = catalogRatesOf(catalog, row.model, ratesCache);
+    if (catalogRates !== null) {
+      cost = priceFromCatalog(catalogRates, row);
       estimated = true;
     }
   }
@@ -229,14 +245,15 @@ function consumeLine(state: FileState, line: string): void {
 
 /**
  * Reads Antigravity CLI (`agy`) session transcripts under `~/.gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`.
- * Prices tokens from opencode's cached `models.dev` catalog (stripping effort suffixes such as `-high`),
- * falling back to Burn's `priceOverrides` (by exact model id), or leaving tokens unpriced.
+ * Prices tokens from Burn's `priceOverrides` first (by exact model id), then from opencode's cached
+ * `models.dev` catalog (stripping effort suffixes such as `-high`), or leaves tokens unpriced.
  */
 export function createAntigravitySessions(opts: { dir: string; modelsPath?: string }): AntigravitySessions {
   const modelsPath = opts.modelsPath ?? opencodeModelsPath();
   const files = new Map<string, FileState>();
   let catalog: unknown = null;
   let catalogStamp: number | null = null;
+  const catalogRatesCache = new Map<string, CatalogRates | null>();
   let gate: Promise<unknown> = Promise.resolve();
   const warned = new Set<string>();
 
@@ -255,10 +272,12 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
     } catch {
       catalogStamp = null;
       catalog = null;
+      catalogRatesCache.clear();
       return null;
     }
     if (stamp !== catalogStamp) {
       catalogStamp = stamp;
+      catalogRatesCache.clear();
       try {
         catalog = JSON.parse(readFileSync(modelsPath, "utf8")) as unknown;
       } catch (err) {
@@ -348,7 +367,7 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
       }
       found++;
       at = Math.max(at, state.stamp);
-      for (const row of state.rows) entries.push(toEntry(row, loadedCatalog, overrides));
+      for (const row of state.rows) entries.push(toEntry(row, loadedCatalog, overrides, catalogRatesCache));
     }
     if (found === 0 || entries.length === 0) return null;
     entries.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));

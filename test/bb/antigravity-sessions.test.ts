@@ -5,6 +5,7 @@ import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/
 import { afterEach, describe, expect, it } from "vitest";
 import {
   antigravityBrainDir,
+  catalogRatesOf,
   createAntigravitySessions,
   extractAntigravityPrompt,
   stripEffortSuffix,
@@ -211,5 +212,35 @@ describe("createAntigravitySessions", () => {
     expect(res.reports[0]?.report?.calls).toBe(1);
     expect(res.reports[0]?.report?.cost.total).toBeCloseTo(1.5, 9);
     await h.experimental_dispose();
+  });
+});
+
+describe("catalog pricing cache and override precedence", () => {
+  it("lets priceOverrides win over models.dev, like Claude and Codex", async () => {
+    const s = setup();
+    s.writeSession("ses-override", [
+      userInput("Hi"),
+      planner({ model: "gemini-4-hydrogen-high", input: 1_000_000, cacheRead: 0, output: 100_000 }),
+    ]);
+    const got = await s.reader.reportOf(["ses-override"], "UTC", {
+      prices: { "gemini-4-hydrogen-high": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 } },
+    });
+    // 1M * 2 + 0.1M * 10 = 3.0, not the catalog's 1.5 + 0.75.
+    expect(got?.report.cost.total).toBeCloseTo(3, 9);
+    expect(got?.report.estimated).toBe(true);
+  });
+
+  it("looks a model up in the catalog once per cache", () => {
+    let scans = 0;
+    const catalog = new Proxy(
+      { other: { models: { "gemini-pro-orchestrator-neon": { cost: { input: 1, output: 2, cache_read: 0 } } } } },
+      { ownKeys(target) { scans += 1; return Reflect.ownKeys(target); } },
+    );
+    const cache = new Map<string, ReturnType<typeof catalogRatesOf>>();
+    expect(catalogRatesOf(catalog, "gemini-pro-orchestrator-neon", cache)).not.toBeNull();
+    expect(catalogRatesOf(catalog, "gemini-pro-orchestrator-neon", cache)).not.toBeNull();
+    expect(scans).toBe(1);
+    expect(catalogRatesOf(catalog, "gemini-pro-orchestrator-neon", new Map())).not.toBeNull();
+    expect(scans).toBe(2);
   });
 });

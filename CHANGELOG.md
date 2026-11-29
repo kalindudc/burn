@@ -2,8 +2,6 @@
 
 Notable changes to Burn, newest first.
 
-<!-- Temporary changelog review test. Do not merge. -->
-
 Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on are tagged `vX.Y.Z` in this repository; earlier versions were not tagged. Each release's commit message has the full detail, including how the release was checked.
 
 ## 0.12.0 - 2026-11-28

@@ -1,7 +1,7 @@
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { OPENAI_CODEX_MODELS } from "@earendil-works/pi-ai/providers/openai-codex.models";
 import { describe, expect, it } from "vitest";
-import { ANTHROPIC_PRICES, listCost, OPENAI_CODEX_PRICES, parsePriceOverrides, priceOf, withPrices } from "../src/prices.js";
+import { ANTIGRAVITY_PRICES, ANTHROPIC_PRICES, GOOGLE_GEMINI_PRICES, listCost, OPENAI_CODEX_PRICES, parsePriceOverrides, priceOf, withPrices } from "../src/prices.js";
 
 const chatCosts = (models: Record<string, { id: string; type?: string; cost: unknown }>) =>
   Object.fromEntries(
@@ -95,5 +95,26 @@ describe("GPT-6.2 pricing", () => {
     expect(cost.cacheRead).toBeCloseTo(cacheRead * 2 * 100_000 / 1e6);
     expect(cost.output).toBeCloseTo(output * 1.5 * 1000 / 1e6);
     expect(listCost(price, overThreshold, { tiers: false }).input).toBeCloseTo(input * 172_001 / 1e6);
+  });
+});
+
+describe("Antigravity and Gemini pricing", () => {
+  it.each([
+    ["gemini-4-neon", 3, 15, 0.15],
+    ["gemini-4-carbon", 4, 20, 0.2],
+    ["gemini-4-argon", 4, 20, 0.2],
+    ["gemini-4-hydrogen", 1.5, 7.5, 0.075],
+    ["gemini-3.8-flash", 0.75, 3.75, 0.075],
+    ["gemini-3.7-flash", 0.75, 3.75, 0.075],
+    ["gemini-3.6-flash", 0.75, 3.75, 0.075],
+  ] as const)("prices %s at Gemini API Standard Paid Tier rates", (model, input, output, cacheRead) => {
+    expect(priceOf(GOOGLE_GEMINI_PRICES, model)).toEqual({ input, output, cacheRead, cacheWrite: 0 });
+  });
+
+  it("maps Antigravity Orchestrator aliases to the Gemini 4 models they run", () => {
+    expect(priceOf(ANTIGRAVITY_PRICES, "gemini-pro-orchestrator")).toEqual(GOOGLE_GEMINI_PRICES["gemini-4-carbon"]);
+    expect(priceOf(ANTIGRAVITY_PRICES, "gemini-pro-orchestrator-neon")).toEqual(GOOGLE_GEMINI_PRICES["gemini-4-neon"]);
+    expect(priceOf(ANTIGRAVITY_PRICES, "gemini-pro-orchestrator-argon")).toEqual(GOOGLE_GEMINI_PRICES["gemini-4-argon"]);
+    expect(priceOf(ANTIGRAVITY_PRICES, "gemini-flash-worker-agy")).toEqual(GOOGLE_GEMINI_PRICES["gemini-4-hydrogen"]);
   });
 });

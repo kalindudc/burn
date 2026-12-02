@@ -13,6 +13,13 @@ const CARRY_MAX_BYTES = 4 * 1024 * 1024;
 const PER_MILLION = 1_000_000;
 const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/;
 const PREFERRED_PROVIDERS = ["google", "anthropic", "openai", "opencode"] as const;
+/** Antigravity's Orchestrator planner and executor transcript model ids and the Gemini 4 models they run (https://antigravity.google/docs/models#orchestrator). */
+const ORCHESTRATOR_MODELS: Readonly<Record<string, string>> = {
+  "gemini-pro-orchestrator": "gemini-4-carbon",
+  "gemini-pro-orchestrator-neon": "gemini-4-neon",
+  "gemini-pro-orchestrator-argon": "gemini-4-argon",
+  "gemini-flash-worker-agy": "gemini-4-hydrogen",
+};
 
 type Env = Readonly<Record<string, string | undefined>>;
 const nonEmpty = (v: string | undefined): string | undefined => (v !== undefined && v.trim() !== "" ? v.trim() : undefined);
@@ -204,7 +211,8 @@ export function catalogRatesOf(
 function computeCatalogRates(catalog: unknown, model: string): CatalogRates | null {
   if (!isRecord(catalog)) return null;
   const stripped = stripEffortSuffix(model);
-  const candidates = stripped !== model ? [stripped, model] : [model];
+  const underlying = ORCHESTRATOR_MODELS[stripped];
+  const candidates = [...new Set([stripped, model, ...(underlying !== undefined ? [underlying] : [])])];
   for (const providerId of PREFERRED_PROVIDERS) {
     const rates = lookupInProvider(catalog[providerId], candidates);
     if (rates !== null) return rates;
@@ -232,8 +240,12 @@ function priceRowToCost(price: PriceRow, row: Extract<ParsedRow, { kind: "assist
   return listCost(price, { input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite }, { tiers: true });
 }
 
-/** A price row for the exact model id, else for the id without its effort suffix. */
-const rowOf = (table: PriceOverrides, model: string): PriceRow | null => priceOf(table, model) ?? priceOf(table, stripEffortSuffix(model));
+/** A price row for the exact model id, else without its effort suffix, else for the Gemini 4 model an Orchestrator alias runs. */
+const rowOf = (table: PriceOverrides, model: string): PriceRow | null => {
+  const stripped = stripEffortSuffix(model);
+  const underlying = ORCHESTRATOR_MODELS[stripped];
+  return priceOf(table, model) ?? priceOf(table, stripped) ?? (underlying !== undefined ? priceOf(table, underlying) : null);
+};
 
 function toEntry(
   row: ParsedRow,

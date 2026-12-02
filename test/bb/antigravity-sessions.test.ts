@@ -293,6 +293,55 @@ describe("built-in Antigravity list prices", () => {
     // 200k at the base $2/M, 300k at the tier's $4/M.
     expect((await s.reader.reportOf([parent], "UTC"))?.report.cost.total).toBeCloseTo(0.4 + 1.2, 9);
   });
+
+  it("prices Antigravity Orchestrator planner and executor aliases via built-in prices, models.dev, and overrides", async () => {
+    const s = setup({ withCatalog: false });
+    s.writeSession(parent, [
+      userInput("Hi"),
+      planner({ model: "gemini-pro-orchestrator", input: 1_000_000, cacheRead: 1_000_000, output: 100_000 }),
+      planner({ model: "gemini-pro-orchestrator-neon", input: 1_000_000, cacheRead: 0, output: 0, step: 2 }),
+      planner({ model: "gemini-pro-orchestrator-argon", input: 1_000_000, cacheRead: 0, output: 0, step: 3 }),
+      planner({ model: "gemini-flash-worker-agy", input: 1_000_000, cacheRead: 1_000_000, output: 100_000, step: 4 }),
+    ]);
+    const builtIn = await s.reader.reportOf([parent], "UTC");
+    expect(builtIn?.report.estimated).toBe(true);
+    // Carbon: $4 + $0.2 + $2 = $6.2; Neon: $3; Argon: $4; Hydrogen: $1.5 + $0.075 + $0.75 = $2.325
+    expect(builtIn?.report.cost.total).toBeCloseTo(6.2 + 3 + 4 + 2.325, 9);
+
+    // An override for the underlying Gemini 4 model applies, while an exact alias override wins first.
+    const underlyingOverride = await s.reader.reportOf([parent], "UTC", {
+      prices: { "gemini-4-carbon": { input: 5, output: 25, cacheRead: 0.25, cacheWrite: 0 } },
+    });
+    expect(underlyingOverride?.report.cost.total).toBeCloseTo((5 + 0.25 + 2.5) + 3 + 4 + 2.325, 9);
+
+    const exactOverride = await s.reader.reportOf([parent], "UTC", {
+      prices: {
+        "gemini-4-carbon": { input: 5, output: 25, cacheRead: 0.25, cacheWrite: 0 },
+        "gemini-pro-orchestrator": { input: 6, output: 30, cacheRead: 0.3, cacheWrite: 0 },
+      },
+    });
+    expect(exactOverride?.report.cost.total).toBeCloseTo((6 + 0.3 + 3) + 3 + 4 + 2.325, 9);
+
+    // A models.dev catalog entry for gemini-4-carbon / gemini-4-hydrogen prices Orchestrator steps too.
+    const c = setup();
+    writeFileSync(
+      c.modelsPath,
+      JSON.stringify({
+        google: {
+          models: {
+            "gemini-4-carbon": { cost: { input: 2, output: 10, cache_read: 0.1 } },
+            "gemini-4-hydrogen": { cost: { input: 1, output: 5, cache_read: 0.05 } },
+          },
+        },
+      }),
+    );
+    c.writeSession(parent, [
+      userInput("Hi"),
+      planner({ model: "gemini-pro-orchestrator", input: 1_000_000, cacheRead: 0, output: 0 }),
+      planner({ model: "gemini-flash-worker-agy", input: 1_000_000, cacheRead: 0, output: 0, step: 2 }),
+    ]);
+    expect((await c.reader.reportOf([parent], "UTC"))?.report.cost.total).toBeCloseTo(3, 9);
+  });
 });
 
 describe("agy steps and compaction", () => {

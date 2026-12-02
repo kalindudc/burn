@@ -126,14 +126,17 @@ export const OPENAI_CODEX_PRICES: PriceTable = {
   },
 };
 
-// Google's Gemini API list prices as models.dev records them (provider "google", read 2026-11-29),
-// the models Antigravity serves: https://ai.google.dev/gemini-api/docs/pricing, https://models.dev. Gemini bills no cache writes, only storage, which a transcript does not show.
+// Google's Gemini API Standard Paid Tier list prices (https://ai.google.dev/gemini-api/docs/pricing,
+// https://models.dev provider "google", checked 2026-12-02), the models Antigravity serves.
+// Gemini bills no cache writes, only storage, which a transcript does not show.
 export const GOOGLE_GEMINI_PRICES: PriceTable = {
   "gemini-4-neon": { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
-  "gemini-4-carbon": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
-  "gemini-4-argon": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+  "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
+  "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
   "gemini-4-hydrogen": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
   "gemini-3.8-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+  "gemini-3.7-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+  "gemini-3.6-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
   "gemini-3.5-flash": { input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 },
   "gemini-3.5-flash-lite": { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 },
   "gemini-3.1-pro-preview": {
@@ -147,13 +150,19 @@ export const GOOGLE_GEMINI_PRICES: PriceTable = {
 };
 
 /**
- * What Antigravity's models cost at their makers' list prices: Gemini, the Claude models it also
- * serves, and GPT-OSS 120B at Vertex AI's rate (models.dev "google-vertex", openai/gpt-oss-120b-maas;
+ * What Antigravity's models cost at their makers' list prices: Gemini (including Orchestrator planner
+ * and executor aliases logged in agy transcripts), the Claude models it also serves, and GPT-OSS 120B
+ * at Vertex AI's rate (models.dev "google-vertex", openai/gpt-oss-120b-maas;
  * https://cloud.google.com/vertex-ai/generative-ai/pricing).
  */
 export const ANTIGRAVITY_PRICES: PriceTable = {
   ...ANTHROPIC_PRICES,
   ...GOOGLE_GEMINI_PRICES,
+  // Antigravity's Orchestrator logs its planner and executor aliases in transcript.jsonl (https://antigravity.google/docs/models#orchestrator).
+  "gemini-pro-orchestrator": GOOGLE_GEMINI_PRICES["gemini-4-carbon"]!,
+  "gemini-pro-orchestrator-neon": GOOGLE_GEMINI_PRICES["gemini-4-neon"]!,
+  "gemini-pro-orchestrator-argon": GOOGLE_GEMINI_PRICES["gemini-4-argon"]!,
+  "gemini-flash-worker-agy": GOOGLE_GEMINI_PRICES["gemini-4-hydrogen"]!,
   "gpt-oss-120b": { input: 0.09, output: 0.36, cacheRead: 0, cacheWrite: 0 },
 };
 

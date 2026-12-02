@@ -2,7 +2,7 @@
 import { loadPluginApp, type RenderedSlot, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { act, fireEvent, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chipView, loadingView, STALE_MS } from "../../extensions/bb/chip.js";
+import { BurnHeaderAction, chipView, loadingView, STALE_MS } from "../../extensions/bb/chip.js";
 import { chipBasis, LAST_CHIP_KEY, readLastChip, saveLastChip } from "../../extensions/bb/last-chip.js";
 import type { rpcContract, UsageAnswer } from "../../extensions/bb/contract.js";
 import { READ_TIMEOUT_MS, WORKING_REFETCH_MS } from "../../extensions/bb/usage.js";
@@ -298,6 +298,24 @@ describe("Burn chip", () => {
     expect(pill.getAttribute("title")).toContain("Burn could not update it: bb is busy");
     fireEvent.click(pill);
     expect((await kept.findByRole("alert")).textContent).toContain("bb is busy");
+  });
+
+  it("refetches after a budget change and only caches the figure calculated under that budget", async () => {
+    const settings = { threadBudget: 5 };
+    const pending: Array<(value: UsageAnswer) => void> = [];
+    const server = backend(undefined, {
+      usage: () => new Promise<UsageAnswer>((resolve) => pending.push(resolve)),
+    });
+    const slot = await renderChip(server, settings);
+    await act(async () => pending[0]!(answer({ budget: { amount: 5, source: "setting" } })));
+    expect(readLastChip(THREAD, chipBasis(settings))?.budget).toBe("/ $5");
+
+    settings.threadBudget = 6;
+    slot.lifecycle.rerender(<BurnHeaderAction threadId={THREAD} projectId="proj_1" isCompactViewport={false} />);
+    expect(pending).toHaveLength(2);
+    expect(readLastChip(THREAD, chipBasis(settings))).toBeNull();
+    await act(async () => pending[1]!(answer({ budget: { amount: 6, source: "setting" } })));
+    expect(readLastChip(THREAD, chipBasis(settings))?.budget).toBe("/ $6");
   });
 
   it("shows no figure kept under other prices or budget, and forgets one for a thread with no usage", async () => {

@@ -63,11 +63,11 @@ export function useOnReconnect(onChange: () => void): void {
  */
 export function useUsage(
   threadId: string,
-  opts: { withChildren?: boolean; listPrice?: boolean } = {},
+  opts: { withChildren?: boolean; listPrice?: boolean; basis?: string } = {},
 ): { answer: UsageAnswer | null; error: string | null; refetch: () => void } {
   const rpc = useRpc<typeof rpcContract>();
   const listPrice = opts.listPrice === true;
-  const key = `${threadId}:${listPrice}`;
+  const key = JSON.stringify([threadId, listPrice, opts.basis]);
   // Tagged with what it answers, so a switch of thread or prices never shows the old answer under the new one.
   const [held, setHeld] = useState<{ key: string; answer: UsageAnswer } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -83,7 +83,6 @@ export function useUsage(
   const replay = useRef<() => void>(() => {});
 
   const refetch = useCallback(function run() {
-    const key = `${threadId}:${listPrice}`;
     const under = flights.current.get(key);
     if (under) {
       under.again = true;
@@ -116,10 +115,11 @@ export function useUsage(
         done();
       },
     );
-  }, [rpc, threadId, listPrice]);
+  }, [rpc, threadId, listPrice, key]);
 
   useEffect(() => {
     setHeld(null);
+    setError(null);
     refetch();
   }, [refetch]);
   useEffect(() => {

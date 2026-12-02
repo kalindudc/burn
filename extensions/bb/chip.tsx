@@ -240,10 +240,9 @@ function ChipFace({ view, fresh, placement }: { view: ChipView; fresh: "in" | "o
   );
 }
 
-function BurnChip({ threadId, answer, error, placement }: { threadId: string; answer: UsageAnswer | null; error: string | null; placement: Placement }) {
+function BurnChip({ threadId, answer, error, placement, basis }: { basis: string; threadId: string; answer: UsageAnswer | null; error: string | null; placement: Placement }) {
   const settings = useSettings().values;
   const prefs = readPrefs(settings);
-  const basis = chipBasis(settings);
   const navigate = useBbNavigate();
   const now = useNow(30_000);
   const fresh = useFreshness(answer?.report ? answer.report.cost.total + (answer.family.total ?? 0) : null);
@@ -256,9 +255,7 @@ function BurnChip({ threadId, answer, error, placement }: { threadId: string; an
   const view = answer === null
     ? loadingView(last, { now, failed: error })
     : chipView(answer, { now, fresh: fresh !== null, chipShows: prefs.chipShows });
-  // Keep the settings stamp captured when this answer arrived.
-  const answerBasis = useMemo(() => basis, [threadId, answer]);
-  const kept = answer === null ? null : lastChipOf(view, answerBasis, Date.now());
+  const kept = answer === null ? null : lastChipOf(view, basis, Date.now());
   const keptKey = kept === null ? null : JSON.stringify([kept.tone, kept.value, kept.unit, kept.budget, kept.progress, kept.tokenOnly, kept.basis]);
   const noUsage = answer !== null && answer.report === null;
   // `kept` is rebuilt every render; keptKey says when what it holds changed.
@@ -329,14 +326,16 @@ function BurnChip({ threadId, answer, error, placement }: { threadId: string; an
  * there the header gets the flame alone. It stays mounted either way, so the chip moves to the row once it appears.
  */
 export function BurnHeaderAction({ threadId, isCompactViewport }: PluginThreadHeaderActionProps): ReactNode {
-  const prefs = readPrefs(useSettings().values);
+  const settings = useSettings().values;
+  const prefs = readPrefs(settings);
+  const basis = chipBasis(settings);
   const navigate = useBbNavigate();
-  const { answer, error } = useUsage(threadId, { withChildren: true });
+  const { answer, error } = useUsage(threadId, { withChildren: true, basis });
   const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
   const mount = useFooterMount(prefs.chip ? anchor : null);
   useEffect(() => registerPanelOpener(threadId, (params) => openPanelIn(navigate, params)), [threadId, navigate]);
   const placement: Placement = mount !== null ? "footer" : isCompactViewport ? "compact" : "header";
-  const chip = prefs.chip ? <BurnChip threadId={threadId} answer={answer} error={error} placement={placement} /> : null;
+  const chip = prefs.chip ? <BurnChip basis={basis} threadId={threadId} answer={answer} error={error} placement={placement} /> : null;
   return (
     <span ref={setAnchor} className={prefs.chip && mount === null ? "inline-flex items-center" : "hidden"}>
       {chip !== null && mount !== null ? createPortal(chip, mount) : chip}

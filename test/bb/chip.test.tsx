@@ -288,7 +288,7 @@ describe("Burn chip", () => {
   it("keeps the last figure, still, when the first read fails, and the dash when there is none", async () => {
     const failing = backend(undefined, { usage: () => Promise.reject(new Error("bb is busy")) });
     const none = await renderChip(failing);
-    await none.findByRole("button", { name: /waiting for the first model call/ });
+    await none.findByRole("button", { name: /Thread cost unavailable/ });
     saveLastChip(THREAD, { tone: "over", value: "$9.10", unit: null, budget: "/ $5", progress: 1, tokenOnly: false, basis: chipBasis({}), at: Date.now() - 60_000 });
     const kept = await renderChip(failing);
     const pill = await kept.findByRole("button", { name: /^Thread cost \$9\.10 when last seen; Burn could not update it/ });
@@ -296,6 +296,8 @@ describe("Burn chip", () => {
     expect(pill.dataset.tone).toBe("over");
     expect(pill.hasAttribute("data-loading")).toBe(false);
     expect(pill.getAttribute("title")).toContain("Burn could not update it: bb is busy");
+    fireEvent.click(pill);
+    expect((await kept.findByRole("alert")).textContent).toContain("bb is busy");
   });
 
   it("shows no figure kept under other prices or budget, and forgets one for a thread with no usage", async () => {

@@ -289,10 +289,11 @@ export interface BurnCardProps {
   onCopy: () => Promise<boolean>;
   /** The thread's first read is still under way, so a missing answer is no sign of a wait. */
   loading?: boolean;
+  error?: string | null;
 }
 
 /** The chip's popover: what the thread cost, against its budget, where it went and on which models. */
-export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onOpenDetails, onCopy, loading = false }: BurnCardProps): ReactNode {
+export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onOpenDetails, onCopy, loading = false, error = null }: BurnCardProps): ReactNode {
   const [editing, setEditing] = useState(false);
   const [copied, copy] = useCopied();
   const report = answer?.report ?? null;
@@ -316,7 +317,7 @@ export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onO
       </div>
       {report === null ? (
         <div className="px-3 py-2.5">
-          {answer?.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : answer === null && loading ? <LoadingNotice /> : <WaitingNotice />}
+          {answer === null && error !== null ? <p role="alert">Could not load the figures: {error}</p> : answer?.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : answer === null && loading ? <LoadingNotice /> : <WaitingNotice />}
         </div>
       ) : (
         <>

@@ -134,9 +134,9 @@ export function loadingView(last: LastChip | null, opts: { now: number; failed?:
       running: false,
       stale: false,
       tokenOnly: false,
-      loading: true,
-      label: "Thread cost: loading. Click for details.",
-      title: "Loading the thread's cost.",
+      loading: failed === null,
+      label: failed === null ? "Thread cost: loading. Click for details." : "Thread cost unavailable. Click for details.",
+      title: failed === null ? "Loading the thread's cost." : `Burn could not load the figures: ${failed}`,
     };
   }
   const total = `${last.value}${last.tokenOnly ? " tok" : ""}`;
@@ -253,10 +253,12 @@ function BurnChip({ threadId, answer, error, placement }: { threadId: string; an
   // Read once per thread and settings, before the first paint, so a thread opened again never flashes a dash.
   const last = useMemo(() => (answered ? null : readLastChip(threadId, basis)), [threadId, basis, answered]);
   // Before the first answer: the last figure (or a dash) while loading; after a failed read, the last figure if there is one.
-  const view = answer === null && (error === null || last !== null)
+  const view = answer === null
     ? loadingView(last, { now, failed: error })
     : chipView(answer, { now, fresh: fresh !== null, chipShows: prefs.chipShows });
-  const kept = answer === null ? null : lastChipOf(view, basis, Date.now());
+  // Keep the settings stamp captured when this answer arrived.
+  const answerBasis = useMemo(() => basis, [threadId, answer]);
+  const kept = answer === null ? null : lastChipOf(view, answerBasis, Date.now());
   const keptKey = kept === null ? null : JSON.stringify([kept.tone, kept.value, kept.unit, kept.budget, kept.progress, kept.tokenOnly, kept.basis]);
   const noUsage = answer !== null && answer.report === null;
   // `kept` is rebuilt every render; keptKey says when what it holds changed.
@@ -304,6 +306,7 @@ function BurnChip({ threadId, answer, error, placement }: { threadId: string; an
         <BurnCard
           answer={answer}
           loading={answer === null && error === null}
+          error={error}
           threadId={threadId}
           defaultBudget={prefs.threadBudget}
           discounted={prefs.discounted}

@@ -58,7 +58,7 @@ function composerFooter(): HTMLElement {
 }
 
 const settle = async () => act(async () => {});
-const chipButton = (slot: RenderedSlot) => within(slot.container).findByRole("button", { name: /Thread cost/ });
+const chipButton = (slot: RenderedSlot) => within(slot.container).findByRole("button", { name: /^Thread cost [^:]/ });
 const costOf = (total: number) => ({ input: total, output: 0, cacheRead: 0, cacheWrite: 0, total });
 
 const FAMILY = {

@@ -16,11 +16,16 @@ import {
 import { outputPerSec, reportOutputPerSec, type TurnRow, type UsageReport } from "../../src/report.js";
 import { AgentRows, CostBreakdown, agentLabel } from "./agents.js";
 import { BudgetEditor } from "./budget-editor.js";
-import { BudgetStatus, CopyAction, EstimatedNote, Label, Models, StoppedNotice, WaitingNotice, WhereItWent } from "./card.js";
+import { BudgetStatus, CopyAction, EstimatedNote, Label, MissingLogNotice, Models, StoppedNotice, WaitingNotice, WhereItWent } from "./card.js";
 import { MiniBars } from "./charts.js";
+import type { EffectiveBudget } from "./budgets.js";
 import type { Family, UsageAnswer } from "./contract.js";
+import { childUsageCount } from "./family.js";
 import { cn } from "./lib/utils.js";
 import { readPrefs } from "./prefs.js";
+import { spendTimeLabel } from "./spend-axis.js";
+import { CumulativeSpendChart } from "./spend-chart.js";
+import { buildSpendHistory } from "./spend-history.js";
 import { copySummary } from "./summary.js";
 import { useUsage } from "./usage.js";
 
@@ -45,21 +50,20 @@ function Kpis({ answer, report, atList }: { answer: UsageAnswer; report: UsageRe
   const tokenOnly = isTokenOnly(report);
   const own = report.cost.total;
   const { family, budget } = answer;
-  const kids = family.children.length;
   const fromKids = family.total - own;
   const speed = reportOutputPerSec(report);
-  const share = budget !== null && !tokenOnly ? `${Math.round((own / budget.amount) * 100)}% of ${formatBudget(budget.amount)} budget` : "No budget";
+  const share = budget !== null && !tokenOnly ? `${Math.round(((budget.includeChildren ? family.total : own) / budget.amount) * 100)}% of ${formatBudget(budget.amount)} budget${budget.includeChildren ? " including children" : ""}` : "No budget";
   return (
     <div className="grid grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))] gap-2" data-testid="kpis">
       <Kpi label="This thread" value={<CostBreakdown answer={answer} scope="thread">{usageLabel(report)}</CostBreakdown>} sub={atList ? "At list price" : share} />
-      {kids > 0 ? (
+      {family.reportedChildCount > 0 ? (
         <Kpi
-          label={`With ${kids} ${kids === 1 ? "child" : "children"}`}
+          label={`With ${childUsageCount(family)} ${family.childCount === 1 ? "child" : "children"}`}
           value={<CostBreakdown answer={answer} scope="family">{formatAmount(family.total, family.estimated)}</CostBreakdown>}
           sub={`+${formatUsd(fromKids)} in children (${family.total > 0 ? Math.round((fromKids / family.total) * 100) : 0}%)`}
         />
       ) : (
-        <Kpi label="Children" value="None" sub="No child thread has reported" />
+        <Kpi label="Children" value={family.childCount || "None"} sub="No child thread has reported" />
       )}
       <Kpi label="With agents" value={agentLabel(family.agents)} sub={family.agents?.rows.length ? `${family.agents.count ?? family.agents.rows.length} subagents · part of the totals above${family.agents.coverage === "partial" ? " · partial" : ""}` : family.agents?.coverage === "available" ? "No saved subagent usage" : "Source has no complete agent breakdown"} />
       <Kpi
@@ -70,6 +74,45 @@ function Kpis({ answer, report, atList }: { answer: UsageAnswer; report: UsageRe
       <Kpi label="Cache" value={report.cacheHitPct !== null ? `${report.cacheHitPct.toFixed(0)}%` : "—"} sub="hit rate" />
       <Kpi label="Speed" value={speed !== null ? formatSpeed(speed) : "—"} sub={speed !== null ? "output, timed calls" : "no timed calls"} />
     </div>
+  );
+}
+
+function ThreadSpend({ report, atList, budget }: { report: UsageReport; atList: boolean; budget: EffectiveBudget | null }): ReactNode {
+  const history = buildSpendHistory(report);
+  const amount = (n: number) => formatAmount(n, report.estimated);
+  const title = "Spend over time";
+  if (history === null) {
+    return (
+      <section aria-label={title}>
+        <Label aside="this thread">{title}</Label>
+        <p className="text-xs text-muted-foreground">
+          {report.cost.total > 0 ? `${amount(report.cost.total)} not plotted: no usable spend history.` : "No priced spend to plot."}
+        </p>
+      </section>
+    );
+  }
+  const { points, from, to, carried, unplotted, plotted, hasHourly } = history;
+  const budgetUsd = budget !== null && !atList && !budget.includeChildren && budget.amount / 2 <= plotted ? budget.amount : undefined;
+  const start = spendTimeLabel(from);
+  const end = spendTimeLabel(to);
+  const span = from === to ? `at ${end}` : `from ${start} to ${end}`;
+  const turnMarkers = report.turns.filter((turn) => turn.n > 0 && turn.at >= from && turn.at <= to).map((turn) => turn.at);
+  const summary = [
+    `Cumulative spend for this thread: ${amount(plotted)} plotted ${span}, local time.`,
+    budgetUsd !== undefined ? `${formatBudget(budgetUsd)} thread budget.` : "",
+    turnMarkers.length > 0 ? "Baseline marks show recorded turn starts." : "",
+  ].filter(Boolean).join(" ");
+  return (
+    <section aria-label={title}>
+      <Label aside="this thread">{title}</Label>
+      <CumulativeSpendChart points={points} from={from} to={to} estimated={report.estimated} ariaLabel={summary}
+        budgetUsd={budgetUsd} turnMarkers={turnMarkers} showOpening={carried > 0} />
+      <p className="mt-1 text-[11px] text-muted-foreground">
+        {hasHourly ? "Hourly amounts are spread within each hour. " : null}Dot: end of recorded history.
+      </p>
+      {carried > 0 ? <p className="mt-1 text-[11px] text-muted-foreground">Starts at {amount(carried)}: earlier spend has no hourly detail.</p> : null}
+      {unplotted > 0 ? <p className="mt-1 text-[11px] text-muted-foreground">{amount(unplotted)} not plotted: timing unavailable.</p> : null}
+    </section>
   );
 }
 
@@ -240,6 +283,11 @@ function FamilyList({ answer, report, onOpen }: { answer: UsageAnswer; report: U
   return (
     <section>
       <Label aside="live">This thread and its children</Label>
+      {family.reportedChildCount > family.children.length ? (
+        <p className="mb-1.5 text-[11px] text-muted-foreground">
+          Showing {family.children.length} of {family.reportedChildCount} child threads with usage, ordered by cost.
+        </p>
+      ) : null}
       <div className="overflow-hidden rounded-lg border border-border text-[12.5px]" data-testid="family">
         <div className={row}>
           <Dot running={report.running} />
@@ -311,18 +359,23 @@ export function BurnPanel({ threadId, params }: PluginThreadPanelProps): ReactNo
   return (
     <div className="flex flex-col gap-4 text-xs" data-testid="burn-panel">
       {prices}
-      {report === null ? <WaitingNotice /> : <Kpis answer={answer} report={report} atList={atList} />}
+      {report === null ? (
+        answer.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : <WaitingNotice />
+      ) : (
+        <Kpis answer={answer} report={report} atList={atList} />
+      )}
       {report?.coverageNote ? <p className="text-xs text-warning-text">{report.coverageNote}</p> : null}
       {report?.estimated ? <EstimatedNote /> : null}
       {report?.stoppedAt != null ? <StoppedNotice stoppedAt={report.stoppedAt} budget={budget} /> : null}
+      {report !== null ? <ThreadSpend report={report} atList={atList} budget={budget} /> : null}
       {report !== null ? <Turns report={report} /> : null}
       {report !== null ? <FamilyList answer={answer} report={report} onOpen={(id) => navigate.toThread(id)} /> : null}
       <section data-testid="panel-budget">
         <Label>Budget</Label>
-        {report !== null && !isTokenOnly(report) && !atList ? <BudgetStatus cost={report.cost.total} budget={budget} /> : null}
+        {report !== null && !isTokenOnly(report) && !atList ? <BudgetStatus cost={budget?.includeChildren ? answer.family.total : report.cost.total} budget={budget} /> : null}
         <div className="mt-2">
           <BudgetEditor
-            key={`${budget?.source ?? "none"}:${budget?.amount ?? ""}`}
+            key={`${threadId}:${budget?.source ?? "none"}:${budget?.amount ?? ""}:${budget?.includeChildren ?? false}`}
             threadId={threadId}
             budget={budget}
             defaultBudget={prefs.threadBudget}

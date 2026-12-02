@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { PriceOverrides } from "../../src/prices.js";
 import type { UsageReport } from "../../src/report.js";
 import type { ThreadDirectory } from "./directory.js";
-import { createEventReader } from "./events.js";
+import { throttleByKey } from "./coalesce.js";
+import { createEventReader, EVENT_READ_QUIET_MS } from "./events.js";
 import { type Harness, harnessOf } from "./harnesses.js";
 import { HOST_BATCH, hostContract, hostSignals } from "./host/contract.js";
 import { createHostWatch } from "./hosts.js";
@@ -27,7 +28,9 @@ const HOST_WAIT_CONCURRENCY = 4;
 const HOST_WAIT_PENDING_MAX = 2 * HOST_WAIT_CONCURRENCY;
 const REPORT_TTL_MS = 60_000;
 /** How many threads are looked up at once: enough to use a fast bb, few enough not to swamp it. */
-const FACTS_CONCURRENCY = 32;
+const FACTS_CONCURRENCY = 8;
+/** How many event-backed threads are read at once, so a page over hundreds of threads does not flood bb. */
+const EVENTS_CONCURRENCY = 8;
 /** How long an unreachable host is left alone after its first failure; each failure in a row doubles it, up to HOST_RETRY_MAX_MS. */
 const HOST_RETRY_MS = 60_000;
 const HOST_RETRY_MAX_MS = 30 * 60_000;
@@ -39,6 +42,8 @@ const EVENTS_PAGE = 100;
 const LOOKUP_TRIES = 3;
 // Room for every thread a month of use touches: a scan over more threads than a cache holds evicts each entry just before it is read again.
 const CACHE_MAX = 5000;
+/** bb event reads at once when checking whether pi threads with no log have finished a turn. */
+const MISSING_CHECKS_MAX = 4;
 /** A held report takes about 10 KB, so fewer are kept than the small per-thread facts. */
 const REPORTS_MAX = 2000;
 
@@ -50,6 +55,8 @@ export interface LogReport {
   report: UsageReport;
   at: number;
   source: "log" | "events";
+  /** The last saved report, not corroborated by this read. */
+  stale?: true;
 }
 
 export interface ReportSource {
@@ -63,6 +70,17 @@ export interface ReportSource {
   running(threadId: string): Promise<boolean>;
   /** How many of these threads' figures are still being read right now, for a progress line. */
   reading(threadIds: readonly string[]): number;
+  /**
+   * A pi thread that has finished a turn but whose machine found no session log for it, with the
+   * folders it looked in; null otherwise, including while Burn has not checked yet.
+   */
+  missingLog(threadId: string): { searched: string[] } | null;
+  /** Read the thread from its machine again on the next read, as after its pi named a new session log. */
+  invalidate(threadId: string): void;
+  /** Bumped each time the source drops this thread's figures to read it again, so a cache built on its report knows it is stale. */
+  version(threadId: string): number;
+  /** The thread's log is in a folder its machine does not watch, so a report from its pi is the only news that it changed. */
+  unwatched(threadId: string): boolean;
   /** Reads these threads' details in the background, so a page over them does not start cold. */
   warm(threadIds: readonly string[]): Promise<void>;
   /** How Burn reads the thread, or null when bb could not say. */
@@ -83,6 +101,8 @@ interface Facts {
   /** null when the lookup failed. */
   providerId: string | null;
   sessionIds: string[];
+  /** bb named at least one of `sessionIds` in an identity event, rather than Burn falling back to the thread id alone. */
+  identified?: boolean;
   /** The file names the host reports changes by. */
   stems: Set<string>;
   /** The lookup found no session id of its own, only the thread-id fallback, so it is worth repeating soon. */
@@ -94,6 +114,65 @@ interface Facts {
 }
 
 const logSchema = z.object({ report: usageReportSchema, at: z.number() });
+
+type HostHarness = "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi" | "dsh" | "zcode" | "mirror" | "minimax" | "hermes";
+
+const READER_TO_HARNESS: Readonly<Record<string, HostHarness>> = {
+  "claude-log": "claude",
+  "antigravity-log": "antigravity",
+  "kimi-log": "kimi",
+  "dsh-log": "dsh",
+  "zcode-db": "zcode",
+  "mirror-db": "mirror",
+  "minimax-db": "minimax",
+  "hermes-db": "hermes",
+  "omp-log": "omp",
+  "opencode-db": "opencode",
+  "pi-log": "pi",
+};
+
+const HARNESS_SOURCE_DESC: Readonly<Record<HostHarness, string>> = {
+  claude: "Claude transcripts",
+  antigravity: "Antigravity transcripts",
+  kimi: "Kimi Code logs",
+  dsh: "DSH logs",
+  zcode: "ZCode database",
+  mirror: "Mirror database",
+  minimax: "MiniMax Code history",
+  hermes: "Hermes database",
+  omp: "OMP session logs",
+  pi: "pi session logs",
+  opencode: "opencode's database",
+};
+
+const HARNESS_DISPLAY_NAME: Readonly<Record<HostHarness, string>> = {
+  claude: "Claude",
+  antigravity: "Antigravity",
+  kimi: "Kimi Code",
+  dsh: "DSH",
+  zcode: "ZCode",
+  mirror: "Mirror",
+  minimax: "MiniMax Code",
+  hermes: "Hermes",
+  omp: "OMP",
+  pi: "pi",
+  opencode: "OpenCode",
+};
+
+const PRICED_HARNESSES = new Set<HostHarness>(["claude", "antigravity", "kimi", "dsh", "zcode", "mirror", "minimax", "hermes"]);
+const SINCE_HARNESSES = new Set<HostHarness>(["claude", "antigravity", "kimi", "dsh", "zcode", "mirror", "minimax", "hermes"]);
+const EVENT_REFRESH_READERS = new Set(["opencode-db", "claude-log", "omp-log", "antigravity-log", "kimi-log", "dsh-log", "zcode-db", "mirror-db", "minimax-db", "hermes-db"]);
+const EVENT_FALLBACK_NOTES: Readonly<Record<string, string>> = {
+  "acp-omp": "Limited coverage: OMP session logs are unavailable. Only BB's recorded usage is shown; model calls, tokens and timing may be missing.",
+  opencode2: "Limited coverage: OpenCode's database is unavailable. Only BB's recorded usage is shown; model calls, cost and child sessions may be missing.",
+  "acp-kimi-code": "Limited coverage: Kimi Code session logs are unavailable. Only BB's recorded usage is shown; native agent calls, tokens and cost may be missing.",
+  "acp-dsh": "Limited coverage: DSH session logs are unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-zcode": "Limited coverage: ZCode database is unavailable. Only BB's recorded usage is shown; native agent calls, tokens and cost may be missing.",
+  "acp-mirror": "Limited coverage: Mirror database is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-minimax-code": "Limited coverage: MiniMax Code history is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-hermes-agent": "Limited coverage: Hermes database is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "claude-code": "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
+};
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -145,6 +224,10 @@ export function createReportSource(
     retryMs?: number;
     retryMax?: number;
     hostWaitStepsMs?: readonly number[];
+    /** How long a working thread's event notices are folded together; tests pass 0. */
+    quietMs?: number;
+    /** The session log a pi thread's Burn pi extension last named, for the host to read first. */
+    sessionFileOf?: (threadId: string) => Promise<string | null>;
   },
 ): ReportSource {
   const now = opts.now ?? Date.now;
@@ -152,7 +235,7 @@ export function createReportSource(
   const retryMax = opts.retryMax ?? FACTS_RETRY_MAX;
   const hostWaitSteps = opts.hostWaitStepsMs ?? HOST_WAIT_STEPS_MS;
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
-  const events = createEventReader(bb, { onChange: opts.onChange, now, overrides: opts.overrides });
+  const events = createEventReader(bb, { onChange: opts.onChange, now, overrides: opts.overrides, ...(opts.quietMs !== undefined ? { quietMs: opts.quietMs } : {}) });
   const facts = new Map<string, Facts>();
   const statuses = new Map<string, string>();
   // When a thread event last set each thread's status, so a lookup answered from before it does not undo it.
@@ -177,6 +260,65 @@ export function createReportSource(
   // A host that failed, when it last did and how long it is left alone. Present from its first failure until
   // a read succeeds or bb says it connected, which is also how a failure is logged once, not on every attempt.
   const failures = new Map<string, { at: number; delay: number }>();
+  /** Hosts already logged for a pi session log this plugin may not read, so a host logs it once per load. */
+  const deniedHosts = new Map<string, true>();
+  // pi threads whose machine has no log for them although they finished a turn: the folders it searched.
+  const missing = new Map<string, { hostId: string; searched: string[] }>();
+  // Whether bb says a pi thread finished a turn. A no is asked again once the thread's status changes.
+  const ran = new Map<string, boolean>();
+  const checking = new Set<string>();
+  const checkQueue: Array<() => Promise<void>> = [];
+  let checksActive = 0;
+  /** Hosts already logged for a pi thread with no log, so a host logs it once per load. */
+  const missingHosts = new Map<string, true>();
+  /** pi threads whose log is in a folder their host does not watch, which only their pi's reports say has changed. */
+  const unwatchedThreads = new Map<string, true>();
+
+  function pumpChecks(): void {
+    while (checksActive < MISSING_CHECKS_MAX && checkQueue.length > 0) {
+      const task = checkQueue.shift()!;
+      checksActive++;
+      void task().finally(() => {
+        checksActive--;
+        pumpChecks();
+      });
+    }
+  }
+
+  /** A pi thread's machine found no log: if bb says the thread finished a turn, its log is somewhere Burn does not look. */
+  function checkMissing(threadId: string, hostId: string, searched: string[]): void {
+    if (checking.has(threadId) || disposed) return;
+    checking.add(threadId);
+    checkQueue.push(async () => {
+      try {
+        let didRun = ran.get(threadId);
+        for (let tries = 0; didRun === undefined && tries < 2; tries++) {
+          const heard = heardAt.get(threadId);
+          const page = await bb.sdk.threads.events.list({ threadId, types: ["turn/completed"], order: "asc", limit: "1" });
+          if (page.length > 0) didRun = true;
+          // A status change while bb answered may be the first turn finishing: a no from before it is asked again.
+          else if (heardAt.get(threadId) === heard) didRun = false;
+          if (didRun !== undefined) remember(ran, threadId, didRun);
+        }
+        if (!didRun || disposed) return;
+        const known = missing.has(threadId);
+        remember(missing, threadId, { hostId, searched });
+        if (!missingHosts.has(hostId)) {
+          remember(missingHosts, hostId, true);
+          const where = searched.length > 0 ? searched.join(", ") : "the folders Burn knows";
+          bb.log.warn(
+            `pi thread ${threadId} on ${hostId} has finished a turn, but Burn found no session log for it in ${where}, so it shows no new cost for such threads there. If bb keeps pi's sessions elsewhere on that machine, see Burn's troubleshooting guide.`,
+          );
+        }
+        if (!known) opts.onChange([threadId]);
+      } catch (err) {
+        if (!disposed) bb.log.warn(`checking whether pi thread ${threadId} has finished a turn failed: ${message(err)}`);
+      } finally {
+        checking.delete(threadId);
+      }
+    });
+    pumpChecks();
+  }
   // The host read under way per thread, which a second caller joins instead of asking the host again, and
   // when the caller that started it stopped waiting: a joiner waits no longer, since that caller's late read signals.
   const reading = new Map<string, { run: Promise<void>; until: number }>();
@@ -261,7 +403,7 @@ export function createReportSource(
     }
     note(row.listedAt, row.status);
     const reader = harnessOf(row.providerId).reader;
-    if (reader !== "pi-log" && reader !== "opencode-db" && reader !== "claude-log" && reader !== "kimi-log" && reader !== "dsh-log" && reader !== "zcode-db" && reader !== "mirror-db" && reader !== "minimax-db" && reader !== "hermes-db") {
+    if (reader === "events") {
       return { at: now(), hostId: null, providerId: row.providerId, sessionIds: [], stems: new Set() };
     }
     const providerId = row.providerId;
@@ -289,14 +431,15 @@ export function createReportSource(
       return { at: now(), hostId: null, providerId: row.providerId, sessionIds: [], stems: new Set(), awaitingHost: statuses.get(threadId) === "active" };
     }
     // The thread id too, for a session named after the thread rather than an identity.
-    const sessionIds = [...new Set([...(await identitiesOf(threadId)), threadId])].slice(-SESSIONS_MAX);
+    const identities = await identitiesOf(threadId);
+    const sessionIds = [...new Set([...identities, threadId])].slice(-SESSIONS_MAX);
     // Only pi's bridge names its session files after these ids.
     const stems = reader === "pi-log" ? new Set(sessionIds.map(sessionStem)) : new Set<string>();
     let parentSessionIds: string[] | undefined;
-    if (reader === "claude-log" && row.sourceThreadId) {
+    if ((reader === "claude-log" || reader === "antigravity-log") && row.sourceThreadId) {
       parentSessionIds = [...new Set(await identitiesOf(row.sourceThreadId))].slice(-SESSIONS_MAX);
     }
-    return { at: now(), hostId, providerId: row.providerId, sessionIds, stems, since: row.since, parentSessionIds };
+    return { at: now(), hostId, providerId: row.providerId, sessionIds, identified: identities.length > 0, stems, since: row.since, parentSessionIds };
   }
 
   /**
@@ -514,18 +657,30 @@ export function createReportSource(
 
   async function ask(
     hostId: string,
-    harness: "pi" | "opencode" | "claude" | "kimi" | "dsh" | "zcode" | "mirror" | "minimax" | "hermes",
+    harness: HostHarness,
     threadIds: string[],
     answers: Map<string, LogReport | null>,
   ): Promise<void> {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    // Host log readers price tokens themselves; pi and opencode record their own cost.
-    const prices = (harness === "claude" || harness === "kimi" || harness === "dsh" || harness === "zcode" || harness === "mirror" || harness === "minimax" || harness === "hermes") ? (opts.overrides?.() ?? {}) : {};
+    // Host readers that price tokens themselves take Burn's overrides; pi and opencode record their own cost.
+    const prices = PRICED_HARNESSES.has(harness) ? (opts.overrides?.() ?? {}) : {};
+    // The Claude and Antigravity readers leave out what a forked thread copied from its parent.
+    const forks = harness === "claude" || harness === "antigravity";
     for (let start = 0; start < threadIds.length; start += HOST_BATCH) {
       const batch = threadIds.slice(start, start + HOST_BATCH);
+      // Taken before anything awaits, so news that arrives meanwhile, such as a new session file, outdates this read.
       const seen = new Map(batch.map((id) => [id, versions.get(id) ?? 0]));
       const checkedAt = now();
       const gen = priceGeneration;
+      const hints = new Map<string, string>();
+      if (harness === "pi" && opts.sessionFileOf) {
+        await Promise.all(
+          batch.map(async (threadId) => {
+            const file = await opts.sessionFileOf!(threadId).catch(() => null);
+            if (file) hints.set(threadId, file);
+          }),
+        );
+      }
       let answer: Awaited<ReturnType<typeof host.call<"reports">>>;
       try {
         answer = await host.call(
@@ -536,10 +691,12 @@ export function createReportSource(
             threads: batch.map((threadId) => ({
               threadId,
               sessionIds: facts.get(threadId)?.sessionIds ?? [threadId],
-              ...((harness === "claude" || harness === "kimi" || harness === "dsh" || harness === "zcode" || harness === "mirror" || harness === "minimax" || harness === "hermes") && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
-              ...(harness === "claude" && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+              ...(SINCE_HARNESSES.has(harness) && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
+              ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+              ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
+              ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
             })),
-            ...((harness === "claude" || harness === "kimi" || harness === "dsh" || harness === "zcode" || harness === "mirror" || harness === "minimax" || harness === "hermes") && Object.keys(prices).length > 0 ? { prices } : {}),
+            ...(PRICED_HARNESSES.has(harness) && Object.keys(prices).length > 0 ? { prices } : {}),
           },
           { hostId, timeoutMs: HOST_TIMEOUT_MS },
         );
@@ -550,30 +707,46 @@ export function createReportSource(
         if (failure === undefined) failures.set(hostId, { at, delay: HOST_RETRY_MS });
         else if (at - failure.at >= failure.delay) failures.set(hostId, { at, delay: Math.min(failure.delay * 2, HOST_RETRY_MAX_MS) });
         if (failure === undefined) {
-          const what = harness === "claude" ? "Claude transcripts" : harness === "kimi" ? "Kimi Code logs" : harness === "dsh" ? "DSH logs" : harness === "zcode" ? "ZCode database" : harness === "mirror" ? "Mirror database" : harness === "minimax" ? "MiniMax Code database" : harness === "hermes" ? "Hermes database" : harness === "pi" ? "pi session logs" : "opencode's database";
+          const what = HARNESS_SOURCE_DESC[harness];
           bb.log.warn(`reading ${what} on ${hostId} failed, so Burn shows the last figures it read there and asks again after a growing wait: ${message(err)}`);
         }
         return;
       }
       failures.delete(hostId);
-      for (const { threadId, report, at } of answer.reports) {
+      for (const { threadId, report, at, error, searched, unwatched } of answer.reports) {
+        const current = gen === priceGeneration && (versions.get(threadId) ?? 0) === seen.get(threadId);
+        if (error !== undefined && !deniedHosts.has(hostId)) {
+          remember(deniedHosts, hostId, true);
+          bb.log.warn(`reading the pi session log of ${threadId} on ${hostId} failed, so Burn shows the last figures it read for threads it cannot read there: ${error}`);
+        }
+        if (harness === "pi" && current) {
+          if (unwatched) remember(unwatchedThreads, threadId, true);
+          else unwatchedThreads.delete(threadId);
+          // Only a host that says where it looked found no log, and only by a session id bb named: the thread-id fallback alone proves nothing.
+          if (report === null && error === undefined && searched !== undefined && facts.get(threadId)?.identified) checkMissing(threadId, hostId, searched);
+          else if (report !== null) missing.delete(threadId);
+        }
         let got: LogReport | null = report !== null && at !== null ? { report, at, source: "log" } : null;
-        if (gen === priceGeneration && harness === "claude" && got?.report.coverage === "partial") {
+        if (gen === priceGeneration && got?.report.coverage === "partial") {
           const kept = await lastKept(threadId);
-          if (kept && kept.report.coverage !== "partial") {
+          // A session log is only ever appended to, so for pi and OMP a saved report with more spend is the fuller one.
+          if (kept && (harness === "claude" || harness === "antigravity" ? kept.report.coverage !== "partial" : kept.report.cost.total > got.report.cost.total)) {
+            const what = HARNESS_DISPLAY_NAME[harness];
             got = {
               ...kept,
               report: {
                 ...kept.report,
                 coverage: "partial",
-                coverageNote: "Partial latest Claude history: showing the last saved transcript report.",
+                coverageNote: `Partial latest ${what} history: showing the last saved ${harness === "claude" || harness === "antigravity" ? "transcript" : "session"} report.`,
               },
             };
           }
         }
         answers.set(threadId, got);
-        if (gen === priceGeneration && (versions.get(threadId) ?? 0) === seen.get(threadId)) remember(reports, threadId, { got, checkedAt }, REPORTS_MAX);
-        if (got) await save(threadId, got, gen);
+        if (!current) continue;
+        remember(reports, threadId, { got, checkedAt }, REPORTS_MAX);
+        // A partial pi report is shown but never saved, so the last complete one, with its days, stays to fall back on.
+        if (got && !(harness === "pi" && got.report.coverage === "partial")) await save(threadId, got, gen);
       }
     }
   }
@@ -595,6 +768,11 @@ export function createReportSource(
   function hear(thread: { id: string; status: string }): void {
     remember(heardAt, thread.id, now());
     remember(statuses, thread.id, thread.status);
+    if (ran.get(thread.id) !== true) {
+      ran.delete(thread.id);
+      // A pi thread Burn has no log for may have just finished its first turn; read it again so the check runs.
+      if (reports.get(thread.id)?.got === null) invalidate(thread.id);
+    }
   }
 
   /** bb stores a turn's usage just before the thread goes idle, so a status change reads the thread's events again. */
@@ -602,10 +780,10 @@ export function createReportSource(
     hear(thread);
     const reader = harnessOf(thread.providerId).reader;
     if (reader === "events") events.invalidate(thread.id);
-    // These readers have no watch; reread when BB reports activity or a status change.
-    else if (reader === "opencode-db" || reader === "claude-log" || reader === "kimi-log" || reader === "dsh-log" || reader === "zcode-db" || reader === "mirror-db" || reader === "minimax-db" || reader === "hermes-db") {
+    // These readers have no filesystem watch; read again after the provider finishes.
+    else if (EVENT_REFRESH_READERS.has(reader)) {
       invalidate(thread.id);
-      if (reader === "claude-log" || reader === "kimi-log" || reader === "dsh-log" || reader === "zcode-db" || reader === "mirror-db" || reader === "minimax-db" || reader === "hermes-db") events.invalidate(thread.id);
+      if (reader !== "opencode-db" || thread.providerId === "opencode2") events.invalidate(thread.id);
     }
     opts.onChange([thread.id]);
   }
@@ -623,14 +801,37 @@ export function createReportSource(
     heardStatus(thread);
   });
   for (const name of ["thread.idle", "thread.failed"] as const) bb.events.on(name, ({ thread }) => heardStatus(thread));
-  // Burn has no watch on opencode's database; bb records the thread's events, at most once a second, while opencode works.
+  // BB records events at most once a second; refresh readers without a filesystem watch while they work.
+  // Each change makes every open window ask for the thread's figures again, so a working
+  // agent's once-a-second notices are folded into one change per quiet window.
+  const logProviders = new Map<string, string>();
+  const logChanged = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
+    if (disposed) return;
+    invalidate(threadId);
+    const providerId = logProviders.get(threadId);
+    if (providerId !== undefined && providerId in EVENT_FALLBACK_NOTES) events.invalidate(threadId);
+    opts.onChange([threadId]);
+  });
   bb.events.on("experimental_thread.events", ({ thread }) => {
-    if (!["opencode-db", "claude-log", "kimi-log", "dsh-log", "zcode-db", "mirror-db", "minimax-db", "hermes-db"].includes(harnessOf(thread.providerId).reader)) return;
-    invalidate(thread.id);
-    opts.onChange([thread.id]);
+    if (!EVENT_REFRESH_READERS.has(harnessOf(thread.providerId).reader)) return;
+    remember(logProviders, thread.id, thread.providerId);
+    logChanged(thread.id);
   });
 
   return {
+    version(threadId) {
+      return versions.get(threadId) ?? 0;
+    },
+    missingLog(threadId) {
+      const found = missing.get(threadId);
+      return found === undefined ? null : { searched: found.searched };
+    },
+    invalidate(threadId) {
+      invalidate(threadId);
+    },
+    unwatched(threadId) {
+      return unwatchedThreads.has(threadId);
+    },
     async reportsOf(threadIds, { deadlineMs } = {}) {
       const ids = [...new Set(threadIds)];
       const answers = new Map<string, LogReport | null>();
@@ -647,21 +848,22 @@ export function createReportSource(
       });
       const factsInTime = await settlesBy(factsRun, until);
       // Nothing below awaits until every read is registered, so two callers never ask a host for the same thread.
-      const wanted = new Map<string, { hostId: string; harness: "pi" | "opencode" | "claude" | "kimi" | "dsh" | "zcode" | "mirror" | "minimax" | "hermes"; threadIds: string[] }>();
+      const wanted = new Map<string, { hostId: string; harness: HostHarness; threadIds: string[] }>();
+      const eventTargets: Array<{ threadId: string; providerId: string }> = [];
       for (const { threadId, hostId, providerId } of looked) {
         if (fresh(threadId)) continue;
         const reader = providerId === null ? null : harnessOf(providerId).reader;
         if (providerId !== null && reader === "events") {
-          own.push(events.reportOf(threadId, providerId).then((got) => void fromEvents.set(threadId, got && { ...got, source: "events" })));
+          eventTargets.push({ threadId, providerId });
           continue;
         }
         const under = reading.get(threadId);
         if (under) {
-          joined.set(under.run, Math.min(until, under.until));
+          joined.set(under.run, deadlineMs === undefined ? until : Math.min(until, under.until));
           continue;
         }
         if (hostId === null || !hosts.connected(hostId) || hostDown(hostId)) continue;
-        const harness = reader === "claude-log" ? "claude" : reader === "kimi-log" ? "kimi" : reader === "dsh-log" ? "dsh" : reader === "zcode-db" ? "zcode" : reader === "mirror-db" ? "mirror" : reader === "minimax-db" ? "minimax" : reader === "hermes-db" ? "hermes" : reader === "opencode-db" ? "opencode" : "pi";
+        const harness: HostHarness = (reader !== null && READER_TO_HARNESS[reader]) || "pi";
         const key = `${hostId}:${harness}`;
         const group = wanted.get(key) ?? { hostId, harness, threadIds: [] };
         group.threadIds.push(threadId);
@@ -670,6 +872,14 @@ export function createReportSource(
       // Snapshot before any await below: only the threads already in `wanted` are accounted for here,
       // so the rest are exactly the ones a late fact lookup still has to signal.
       const ready = new Set(looked.map((l) => l.threadId));
+      if (eventTargets.length > 0) {
+        own.push(
+          eachLimit(eventTargets, EVENTS_CONCURRENCY, async ({ threadId, providerId }) => {
+            const got = await events.reportOf(threadId, providerId);
+            fromEvents.set(threadId, got && { ...got, source: "events" });
+          }),
+        );
+      }
       for (const { hostId, harness, threadIds: asked } of wanted.values()) {
         const run = ask(hostId, harness, asked, answers);
         for (const threadId of asked) reading.set(threadId, { run, until });
@@ -695,21 +905,29 @@ export function createReportSource(
           if (got) out.set(threadId, got);
           return;
         }
-        const best = got ?? (await lastKept(threadId));
-        if (best) out.set(threadId, best);
-        else if (facts.get(threadId)?.providerId === "claude-code" || facts.get(threadId)?.providerId === "acp-kimi-code" || facts.get(threadId)?.providerId === "acp-dsh" || facts.get(threadId)?.providerId === "acp-zcode" || facts.get(threadId)?.providerId === "acp-mirror" || facts.get(threadId)?.providerId === "acp-minimax-code" || facts.get(threadId)?.providerId === "acp-hermes-agent") {
-          const provider = facts.get(threadId)!.providerId!;
-          const fallback = await events.reportOf(threadId, provider);
-          if (fallback)
-            out.set(threadId, {
-              ...fallback,
-              source: "events",
-              report: {
-                ...fallback.report,
-                coverage: "partial",
-                coverageNote: "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
-              },
-            });
+        const kept = got ?? (await lastKept(threadId));
+        // The machine answered that it has no log, though the thread ran: say the figures are the last ones Burn read.
+        const lost = got === null && kept !== null && missing.has(threadId);
+        const best = lost
+          ? { ...kept, report: { ...kept.report, coverage: "partial" as const, coverageNote: "Burn can no longer find this thread's pi session log, so these are the last figures it read." } }
+          : kept;
+        if (best) out.set(threadId, got ? best : { ...best, stale: true });
+        else {
+          const providerId = facts.get(threadId)?.providerId;
+          const fallbackNote = providerId ? EVENT_FALLBACK_NOTES[providerId] : undefined;
+          if (providerId && fallbackNote) {
+            const fallback = await events.reportOf(threadId, providerId);
+            if (fallback)
+              out.set(threadId, {
+                ...fallback,
+                source: "events",
+                report: {
+                  ...fallback.report,
+                  coverage: "partial",
+                  coverageNote: fallbackNote,
+                },
+              });
+          }
         }
       });
       if (!factsInTime) {
@@ -778,11 +996,15 @@ export function createReportSource(
       retryAttempts.delete(threadId);
       hostSteps.delete(threadId);
       hostQueue.delete(threadId);
-      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners]) map.delete(threadId);
+      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners, missing, ran, unwatchedThreads, logProviders]) map.delete(threadId);
+      // A window still open would otherwise read and announce the deleted thread at its end.
+      logChanged.cancel(threadId);
       await events.forget(threadId);
     },
     dispose() {
       disposed = true;
+      logChanged.dispose();
+      events.dispose();
       hosts.dispose();
       hostQueue.clear();
       for (const timers of [retryTimers, hostTimers]) {

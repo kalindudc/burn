@@ -6,7 +6,8 @@ import type { PriceOverrides } from "../../../src/prices.js";
 import { buildReport, promptExcerpt, type EntryLike, type TokenParts, type UsageReport } from "../../../src/report.js";
 import { ollamaCost } from "./ollama-prices.js";
 
-export const dshSessionsDir = (home = homedir()): string => join(home, ".dsh", "sessions");
+export const dshSessionsDir = (env: NodeJS.ProcessEnv = process.env, home = homedir()): string =>
+  join(env.DSH_HOME?.trim() || join(home, ".dsh"), "sessions");
 const safeId = (s: string) => /^[a-zA-Z0-9_-]+$/.test(s) && !s.startsWith("thr_");
 const object = (v: unknown): Record<string, any> | null => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : null;
 const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
@@ -116,11 +117,15 @@ export function createDshSessions(opts: { dir: string }) {
         if (matched) found++; else missing++;
       }
       if (!found || !at || !entries.some(e => (e as EntryLike & { message?: { role?: string } }).message?.role === "assistant")) return null;
-      const report = buildReport(entries.sort((a,b) => Date.parse(a.timestamp)-Date.parse(b.timestamp)), null, { timeZone });
-      report.coverage = partial || missing || unpriced ? "partial" : "available";
-      if (report.coverage === "partial") report.coverageNote = unpriced
-        ? "Partial estimate: some models or cache writes have no known Ollama price."
-        : "Partial DSH history: some session data, subagents, or inherited fork history may be unavailable.";
+      const report = buildReport(entries.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)), null, { timeZone });
+      const historyPartial = partial || missing > 0;
+      if (historyPartial || unpriced) {
+        report.coverage = "partial";
+        const notes: string[] = [];
+        if (historyPartial) notes.push("Partial DSH history: some session data, subagents, or inherited fork history may be unavailable.");
+        if (unpriced) notes.push("Partial estimate: some models or cache writes have no known Ollama price.");
+        report.coverageNote = notes.join(" ");
+      }
       return { report, at };
     },
   };

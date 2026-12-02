@@ -60,6 +60,9 @@ function contextOf(ctx: ExtensionContext): UsageReport["context"] {
 
 export function createBurn(deps: BurnDeps = {}): (pi: ExtensionAPI) => void {
   return (pi) => {
+    // bb owns usage and budget enforcement for its threads.
+    if (process.env.BB_THREAD_ID) return;
+
     const reporter = deps.reporter ?? createBbReporter({});
     const now = deps.now ?? Date.now;
     const copy = deps.copy ?? copyToClipboard;
@@ -106,7 +109,7 @@ export function createBurn(deps: BurnDeps = {}): (pi: ExtensionAPI) => void {
         panel.component.update(snap.report, snap.policy.budget);
         panel.tui.requestRender();
       }
-      void reporter.report(snap.report, ctx.mode);
+      void reporter.report(snap.report, ctx.mode, ctx.sessionManager.getSessionFile() ?? null);
     }
 
     /** The only place Burn may stop a run: with stop at budget on, for the run that crosses it. */
@@ -117,7 +120,7 @@ export function createBurn(deps: BurnDeps = {}): (pi: ExtensionAPI) => void {
       if (before === null) return;
       const { policy, report } = snap;
       const budget = policy.budget;
-      if (budget === null) return;
+      if (budget === null || policy.includeChildren) return;
       if (running && shouldStop(policy, before, cost)) {
         stoppedAt = now();
         report.stoppedAt = stoppedAt;

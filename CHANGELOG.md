@@ -4,9 +4,64 @@ Notable changes to Burn, newest first.
 
 Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on are tagged `vX.Y.Z` in this repository; earlier versions were not tagged. Each release's commit message has the full detail, including how the release was checked.
 
-## Unreleased
+## 0.12.0 - 2026-11-28
 
-- Read OpenCode 2 session messages and child sessions, while retaining the older schema as a per-session fallback. Include compaction usage and failed calls without token counts.
+Burn adds spend graphs and agent budget tools in BB, fixes early budget stops in BB-managed Pi, and restores usage figures for OpenCode v2 threads.
+
+**NOTICE:** Burn now enables `burn_budget_status` and `burn_set_budget` by default in BB. Agents can inspect budgets for their own threads and descendants and add or lower the same cap you see in the budget editor. The native tool refuses increases unless a parent raises a descendant's cap within its existing shared family budget. Otherwise, change the cap yourself in Burn's budget editor.
+
+- **Spend over time in the thread panel and the Day view.** The Burn tab plots cumulative thread spend at recorded call times and uses hourly totals where finer timing is unavailable. The Burn page's Day Cost view charts the selected day by hour without removing the spend-by-model bar. Both call out incomplete timing, and the graph shows a budget guide only when it applies to the plotted spend.
+- **BB-managed Pi stops at discounted cost.** The standalone Burn Pi extension stays inactive when BB starts Pi. Burn's BB plugin owns budget stops and uses the same discounted spend it shows in the panel. It still accepts reports from older extensions while asking them not to stop runs. Update both packages if you use both, and restart any BB-managed Pi thread that had loaded the old extension.
+- **OpenCode v2 threads show usage again.** Burn reads calls, tokens, and child sessions from OpenCode's database. When a route reports zero cost and Burn knows its rates, it estimates the cost and marks it with `~`. If the database is unavailable, Burn falls back to the usage BB recorded and marks coverage as limited. ([#23](https://github.com/kalindudc/burn/issues/23), [#24](https://github.com/kalindudc/burn/pull/24))
+
+### Contributors
+
+- [Sergey Dreyzin](https://github.com/serjdrej) reported the missing OpenCode v2 usage ([#23](https://github.com/kalindudc/burn/issues/23)) and contributed the fix ([#24](https://github.com/kalindudc/burn/pull/24)).
+
+## 0.11.2 - 2026-11-21
+
+Burn now says when it cannot find a pi thread's session log, instead of waiting for a first model call that already happened. The Burn pi extension tells Burn where its log is, and every pull request and release is checked first.
+
+- **The chip says when Burn cannot find a session log.** When bb says a pi thread has finished a turn but its machine has no session log for it, the chip says Burn cannot find the log, and the card and the Burn tab list the folders it searched. Burn's plugin log names the machine once. A thread whose log disappeared after Burn read it keeps its last figures and says they are the last ones Burn read. Before, such threads looked as if they had not used a model yet, which is why bb's move of the pi session folder went unnoticed until 0.11.1.
+- **The Burn pi extension tells Burn where its session log is.** With each report, the extension names its session log, and Burn also looks for the thread's sessions in that folder. There it reads only regular files named for one of the thread's own sessions, and it reads them again on each report instead of watching the folder. Burn then finds logs that bb keeps elsewhere, for example with `BB_PI_BRIDGE_SESSION_DIR`. Update the extension with `pi update git:github.com/kalindudc/burn` and restart pi threads to use it.
+- **A clearer warning for an outdated pi extension.** A Burn pi extension older than 0.9.0 sends no usage token, so bb ignores its reports. The plugin log now says so and names the command that updates it.
+- **Checks run on every pull request and before each release.** A new Checks workflow runs the type check and the tests on pull requests. Tag release runs them on every push to `main` and tags a release only when they pass; if they fail, the first later commit that passes gets the tag.
+
+## 0.11.1 - 2026-11-21
+
+pi threads in bb show their cost again. Newer bb moved pi's session logs to a new folder, and Burn now reads both the new folder and the old one.
+
+- **pi threads show their cost again on newer bb.** Newer bb keeps pi session logs in its pi provider's own data folder, `~/.bb/plugins/provider-pi/bridge-data/sessions`, instead of `~/.bb/pi-bridge-sessions`. Burn read only the old folder, so pi threads started after the move showed no cost, and threads from before it showed only what they had spent up to the move. Burn now reads both folders and, when both hold a thread's log, uses the copy written most recently, so it works with older and newer bb alike. Burn cannot follow `BB_PI_BRIDGE_SESSION_DIR` when bb gives it only to the pi bridge; see [session logs](docs/troubleshooting.md#session-logs).
+
+## 0.11.0 - 2026-11-20
+
+Burn now reads detailed usage from native OMP sessions in bb, estimates the cost of GPT-6.2 Sol and Astra in Codex, and shows the full child-thread count for large families.
+
+- **OMP threads show calls, tokens, and timing, not just cost.** Burn reads the native session logs to show model calls, cache and reasoning tokens, request durations, and per-prompt tool counts. It includes recorded side calls and blocking task usage without charging twice or counting them as extra assistant calls. Only standard OMP session directories are supported. ([#13](https://github.com/kalindudc/burn/pull/13))
+- **Partial OMP history no longer replaces a higher saved total.** Burn counts duplicate copies once, favors the fullest history, and rediscovers copies without scanning on every read. If some history is unavailable, the report stays marked partial. Burn keeps the saved report when it contains more spend but lets a growing partial log increase the total. ([#13](https://github.com/kalindudc/burn/pull/13), [follow-up](https://github.com/kalindudc/burn/commit/b64a6c12c161904a226440a8ba92044974693d79))
+- **GPT-6.2 Sol and Astra show cost estimates in Codex.** Burn uses OpenAI's standard API rates, including the higher rates for requests over 272,000 input tokens. These are list-price estimates, not subscription charges. ([#21](https://github.com/kalindudc/burn/issues/21), [#22](https://github.com/kalindudc/burn/pull/22))
+- **Large thread families show their full count.** The Burn card and panel distinguish children with recorded usage from the full family. The detail list still shows up to 50 children, ordered by cost. The total already included recorded usage beyond those rows and has not changed.
+- **A clearer contributing guide.** It explains how to report bugs, propose focused fixes, and verify a change before opening a pull request. ([guide update](https://github.com/kalindudc/burn/commit/92c8a9c9a665517d78ebccf256a9743bec6943b9))
+
+### Contributors
+
+- [@arbitraged-life](https://github.com/arbitraged-life) contributed native OMP usage and session discovery ([#13](https://github.com/kalindudc/burn/pull/13)).
+- [@moskvini](https://github.com/moskvini) reported the missing GPT-6.2 prices and added them ([#21](https://github.com/kalindudc/burn/issues/21), [#22](https://github.com/kalindudc/burn/pull/22)).
+
+## 0.10.0 - 2026-11-18
+
+A budget in bb can now cover a whole thread family. Burn also restores usage figures for OpenCode 2 threads and prices Claude Fable 5.2 and GPT-6.1 Terra.
+
+- **Set one budget for a thread and its children.** Turn on **Include child threads** in the budget editor to count discounted spending across descendants and workflow workers without double-counting native subagent usage. Budgets remain thread-only by default. If stopping is enabled, bb stops the family's running work when the total crosses the limit, except for Claude Code threads. In-flight calls can still take spending over the limit.
+- **OpenCode 2 threads show usage again.** Burn reads the new session format, including child sessions, compaction usage, and failed calls without token counts. It falls back to the older format for sessions with no rows in the new one. ([#9](https://github.com/kalindudc/burn/issues/9), [#12](https://github.com/kalindudc/burn/pull/12))
+- **Claude Fable 5.2 and GPT-6.1 Terra now show cost.** Burn also keeps the last known prices for older Codex models that pi no longer lists. ([#15](https://github.com/kalindudc/burn/pull/15))
+- Update the Hono development dependency to 4.13.18. ([#11](https://github.com/kalindudc/burn/pull/11))
+
+### Contributors
+
+- [Jake Lancaster](https://github.com/lanjak) reported the missing OpenCode 2 usage ([#9](https://github.com/kalindudc/burn/issues/9)).
+- [Lev Kovalenko](https://github.com/levkovalenko) contributed the OpenCode 2 fix ([#12](https://github.com/kalindudc/burn/pull/12)).
+- [Nikolai Berezovskii](https://github.com/brzvsk) contributed the model pricing update ([#15](https://github.com/kalindudc/burn/pull/15)).
 
 ## 0.9.4 - 2026-11-06
 

@@ -6,7 +6,8 @@ import type { PriceOverrides } from "../../../src/prices.js";
 import { buildReport, type EntryLike, type UsageReport } from "../../../src/report.js";
 import { ollamaCost } from "./ollama-prices.js";
 
-export const mirrorDbPath = (home = homedir()) => join(home, ".mirror", "state.db");
+export const mirrorDbPath = (env: NodeJS.ProcessEnv = process.env, home = homedir()) =>
+  env.MIRROR_STATE_DB?.trim() || join(home, ".mirror", "state.db");
 type Field = { n: number; wire: number; value: number | Buffer };
 /** Decode only the protobuf wire types used by Mirror's AgentMessage. */
 export function fields(data: Uint8Array): Field[] {
@@ -72,7 +73,7 @@ export function createMirrorSessions(opts: { path: string }) {
               const tokens = { input: Math.max(0, number(u, 1) - cacheRead - cacheWrite), output: number(u, 2), cacheRead, cacheWrite };
               const priced = ollamaCost(provider, model, tokens, ts, own.prices);
               unpriced ||= priced.partial;
-              entries.push({ type: "message", timestamp: new Date(ts).toISOString(), message: { role: "assistant", provider: provider || "unknown", model,
+              entries.push({ type: "message", timestamp: new Date(ts).toISOString(), message: { role: "assistant", provider: provider || "unknown", model: model || "unknown",
                 usage: { ...tokens, cost: priced.cost, estimated: priced.priced } } } as EntryLike);
               at = Math.max(at, ts);
             } catch { partial = true; }
@@ -80,11 +81,15 @@ export function createMirrorSessions(opts: { path: string }) {
         }
       } finally { db.close(); }
       if (!found || !entries.length) return null;
-      const report = buildReport(entries.sort((a,b) => Date.parse(a.timestamp)-Date.parse(b.timestamp)), null, { timeZone });
-      report.coverage = partial || missing || unpriced ? "partial" : "available";
-      if (report.coverage === "partial") report.coverageNote = unpriced
-        ? "Partial estimate: some models or cache writes have no known Ollama price."
-        : "Partial Mirror history: some session or inherited fork data may be unavailable.";
+      const report = buildReport(entries.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)), null, { timeZone });
+      const historyPartial = partial || missing > 0;
+      if (historyPartial || unpriced) {
+        report.coverage = "partial";
+        const notes: string[] = [];
+        if (historyPartial) notes.push("Partial Mirror history: some session or inherited fork data may be unavailable.");
+        if (unpriced) notes.push("Partial estimate: some models or cache writes have no known Ollama price.");
+        report.coverageNote = notes.join(" ");
+      }
       return { report, at };
     },
   };

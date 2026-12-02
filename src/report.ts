@@ -120,6 +120,8 @@ export interface UsageReport {
   stoppedAt: number | null;
   /** Some of the cost is a list-price estimate rather than recorded by the harness. */
   estimated: boolean;
+  /** Some token usage has no positive cost; a free call and a missing price may look the same. */
+  possiblyUnpriced?: boolean;
 }
 
 /** Structural on purpose: pi's SessionEntry interfaces are assignable, and tests use plain objects. */
@@ -194,6 +196,8 @@ interface Loose {
     content?: string | Block[];
     stopReason?: string;
     durationMs?: number;
+    toolName?: string;
+    details?: { usage?: Usage };
   };
   usage?: Usage;
   provider?: string;
@@ -217,11 +221,12 @@ function classify(entry: Loose): Counted | null {
       stopReason: message.stopReason,
     };
   }
-  if (entry.type === "usage" && entry.usage) {
+  if ((entry.type === "usage" || entry.type === "model_usage") && entry.usage) {
     return { usage: entry.usage, key: `${entry.provider}/${entry.model}`, call: false };
   }
-  if (entry.type === "message" && message?.role === "toolResult" && message.usage) {
-    return { usage: message.usage, key: TOOLS_KEY, call: false };
+  if (entry.type === "message" && message?.role === "toolResult") {
+    const usage = message.usage ?? (message.toolName === "task" ? message.details?.usage : undefined);
+    if (usage) return { usage, key: TOOLS_KEY, call: false };
   }
   if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage) {
     return { usage: entry.usage, key: TOOLS_KEY, call: false };
@@ -280,12 +285,13 @@ const finiteNumber = (value: unknown): number => (typeof value === "number" && N
 function slimUsage(usage: unknown): Usage | undefined {
   if (!isRecord(usage) || !isRecord(usage.cost)) return undefined;
   const { cost } = usage;
+  const reasoning = usage.reasoning ?? usage.reasoningTokens;
   return {
     input: finiteNumber(usage.input),
     output: finiteNumber(usage.output),
     cacheRead: finiteNumber(usage.cacheRead),
     cacheWrite: finiteNumber(usage.cacheWrite),
-    reasoning: typeof usage.reasoning === "number" && Number.isFinite(usage.reasoning) ? usage.reasoning : undefined,
+    reasoning: typeof reasoning === "number" && Number.isFinite(reasoning) ? reasoning : undefined,
     cost: {
       input: finiteNumber(cost.input),
       output: finiteNumber(cost.output),
@@ -306,7 +312,7 @@ export function slimEntry(entry: unknown): EntryLike | null {
   const slim: Loose & EntryLike = { type: entry.type, timestamp: entry.timestamp, ...(typeof entry.agentId === "string" ? { agentId: entry.agentId } : {}) };
   const usage = slimUsage(entry.usage);
   if (usage) slim.usage = usage;
-  if (entry.type === "usage") {
+  if (entry.type === "usage" || entry.type === "model_usage") {
     slim.provider = entry.provider as string;
     slim.model = entry.model as string;
   }
@@ -319,8 +325,12 @@ export function slimEntry(entry: unknown): EntryLike | null {
     if (role === "assistant") {
       if (stopReason !== undefined) message.stopReason = stopReason;
       if (durationMs !== undefined) message.durationMs = durationMs;
+      // OMP records request duration in milliseconds as `duration`.
+      else if (typeof entry.message.duration === "number" && Number.isFinite(entry.message.duration)) message.durationMs = entry.message.duration;
     }
-    const messageUsage = slimUsage(entry.message.usage);
+    const taskUsage = role === "toolResult" && entry.message.toolName === "task" && isRecord(entry.message.details)
+      ? entry.message.details.usage : undefined;
+    const messageUsage = slimUsage(entry.message.usage) ?? slimUsage(taskUsage);
     if (messageUsage) message.usage = messageUsage;
     if (role === "user") message.content = promptExcerpt(content);
     else if (Array.isArray(content)) {
@@ -544,6 +554,7 @@ export function buildReport(
   let calls = 0;
   let lastTurnCost = 0;
   let estimated = false;
+  let possiblyUnpriced = false;
   let started = false;
   let startedAt = 0;
   let updatedAt = 0;
@@ -586,6 +597,7 @@ export function buildReport(
     cost.total += usage.cost.total;
     lastTurnCost += usage.cost.total;
     if (usage.estimated === true && usage.cost.total > 0) estimated = true;
+    if (usage.cost.total === 0 && tokensOf(usage) > 0) possiblyUnpriced = true;
 
     const row = models.get(key) ?? newModelRow(key);
     row.cost += usage.cost.total;
@@ -652,5 +664,6 @@ export function buildReport(
     budget: null,
     stoppedAt: null,
     estimated,
+    possiblyUnpriced,
   };
 }

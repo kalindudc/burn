@@ -1,17 +1,17 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { createHostEntry } from "../../extensions/bb/host/entry.js";
-import { createKimiSessions } from "../../extensions/bb/host/kimi-sessions.js";
+import { createKimiSessions, kimiSessionsDir } from "../../extensions/bb/host/kimi-sessions.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const line = (v: unknown) => JSON.stringify(v) + "\n";
 const t = Date.parse("2026-11-14T12:00:00Z");
-const use = (time = t, model = "ollama-cloud/kimi-k3.1-pro") => ({
-  type: "usage.record", usageScope: "turn", time, model,
+const use = (time = t, model = "ollama-cloud/kimi-k3.1-pro", usageScope: string | undefined = "turn") => ({
+  type: "usage.record", ...(usageScope === undefined ? {} : { usageScope }), time, model,
   usage: { inputOther: 100, inputCacheRead: 200, inputCacheCreation: 0, output: 10 },
 });
 function setup() {
@@ -23,6 +23,13 @@ function setup() {
   };
   return { dir, agent, reader: createKimiSessions({ dir }) };
 }
+
+it("resolves kimiSessionsDir from KIMI_CODE_HOME before ~/.kimi-code", () => {
+  expect(kimiSessionsDir({ KIMI_CODE_HOME: " /custom/kimi " }, "/home/me")).toBe("/custom/kimi/sessions");
+  expect(kimiSessionsDir({ KIMI_CODE_HOME: "  " }, "/home/me")).toBe("/home/me/.kimi-code/sessions");
+  expect(kimiSessionsDir({}, "/home/me")).toBe("/home/me/.kimi-code/sessions");
+  expect(kimiSessionsDir({})).toBe(join(homedir(), ".kimi-code", "sessions"));
+});
 
 it("counts only usage records from the requested session and its native agents once", async () => {
   const s = setup(), main = s.agent("session_a", "main"), child = s.agent("session_a", "agent-0");
@@ -39,6 +46,39 @@ it("counts only usage records from the requested session and its native agents o
   expect(got?.report.agents?.rows).toHaveLength(1);
   expect(got?.report.agents?.rows[0]?.calls).toBe(1);
   expect(await s.reader.reportOf(["../session_a"], "UTC")).toBeNull();
+});
+
+it("counts compaction, prompt-prediction, and unscoped usage.record entries alongside turns", async () => {
+  const s = setup(), main = s.agent("session_a", "main");
+  writeFileSync(
+    main,
+    line(use(t, "ollama-cloud/kimi-k3.1-pro", "turn")) +
+      line(use(t + 1, "ollama-cloud/kimi-k3.1-pro", "session")) +
+      line(use(t + 2, "ollama-cloud/kimi-k3.1-pro", "prediction")) +
+      line(use(t + 3, "ollama-cloud/kimi-k3.1-pro", undefined)),
+  );
+  const got = await s.reader.reportOf(["session_a"], "UTC");
+  expect(got?.report.calls).toBe(4);
+  expect(got?.report.tokens).toMatchObject({ input: 400, cacheRead: 800, output: 40 });
+  expect(got?.report.coverage).toBe("available");
+});
+
+it("treats omitted inputCacheRead and inputCacheCreation as 0 while flagging malformed usage partial", async () => {
+  const s = setup(), main = s.agent("session_a", "main");
+  writeFileSync(
+    main,
+    line({ type: "usage.record", usageScope: "turn", time: t, model: "ollama-cloud/kimi-k3.1-pro", usage: { inputOther: 100, output: 10 } }) +
+      line({ type: "usage.record", usageScope: "turn", time: t + 1, model: "ollama-cloud/kimi-k3.1-pro", usage: { inputOther: 0, output: 0 } }),
+  );
+  const clean = await s.reader.reportOf(["session_a"], "UTC");
+  expect(clean?.report.calls).toBe(2);
+  expect(clean?.report.tokens).toMatchObject({ input: 100, cacheRead: 0, cacheWrite: 0, output: 10 });
+  expect(clean?.report.coverage).toBe("available");
+
+  appendFileSync(main, line({ type: "usage.record", usageScope: "turn", time: t + 2, model: "ollama-cloud/kimi-k3.1-pro", usage: { inputOther: 10, inputCacheRead: -1, output: 1 } }));
+  const bad = await s.reader.reportOf(["session_a"], "UTC");
+  expect(bad?.report.calls).toBe(2);
+  expect(bad?.report.coverage).toBe("partial");
 });
 
 it("reads appended complete records, detects rewrites and applies changed prices", async () => {
@@ -83,10 +123,11 @@ it("does not guess a price for cache writes and honours an explicit override", a
 it("returns Kimi reports through the host RPC contract", async () => {
   const s = setup(), main = s.agent("session_a", "main");
   writeFileSync(main, line(use()));
-  const host = experimental_createHostEntryHarness(createHostEntry({ dir: s.dir, kimiDir: s.dir }));
+  const host = experimental_createHostEntryHarness(createHostEntry({ piDirs: () => [s.dir], kimiDir: s.dir }));
   const result = await host.experimental_call("reports", {
     harness: "kimi", timeZone: "UTC", threads: [{ threadId: "thr_00000001", sessionIds: ["session_a"] }],
   });
+  expect(result.dir).toBe(s.dir);
   expect(result.reports[0]?.report?.calls).toBe(1);
   expect(result.reports[0]?.report?.cost.total).toBeCloseTo(0.00034);
   await host.experimental_dispose();

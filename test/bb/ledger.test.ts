@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { harnessOf, harnessWithPrices } from "../../extensions/bb/harnesses.js";
+import { harnessName, harnessOf, harnessWithPrices } from "../../extensions/bb/harnesses.js";
 import { addRows, type EventRow, ledgerEntries, newLedger, splitTokens, type Totals } from "../../extensions/bb/ledger.js";
 import { isTokenOnly } from "../../src/format.js";
 import { ANTHROPIC_PRICES, OPENAI_CODEX_PRICES } from "../../src/prices.js";
@@ -24,6 +24,10 @@ describe("harnessOf", () => {
     expect(harnessOf("pi")).toEqual({ reader: "pi-log", prices: null, cacheInInput: false, perCall: true });
     expect(harnessOf("codex")).toEqual({ reader: "events", prices: OPENAI_CODEX_PRICES, cacheInInput: true, perCall: true, separateChildCounters: true });
     expect(harnessOf("claude-code")).toEqual({ reader: "claude-log", prices: ANTHROPIC_PRICES, cacheInInput: false, perCall: false });
+    expect(harnessOf("acp-antigravity")).toEqual({ reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true });
+    expect(harnessName("acp-antigravity")).toBe("Antigravity");
+    expect(harnessOf("antigravity-plus")).toEqual({ reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true });
+    expect(harnessName("antigravity-plus")).toBe("Antigravity Provider +");
     expect(harnessOf("acp-cursor")).toEqual({ reader: "events", prices: null, cacheInInput: null, perCall: false });
     expect(harnessOf("constructor")).toEqual(harnessOf("acp-cursor"));
   });
@@ -282,5 +286,30 @@ describe("a Kimi Code event fallback", () => {
     const overrides = { [model]: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 } };
     expect(build(harnessWithPrices("acp-kimi-code", overrides)).cost.total).toBeCloseTo(0.003);
     expect(build(harnessWithPrices("acp-kimi-code", {})).cost.total).toBeCloseTo(standard.cost.total);
+  });
+});
+
+describe("Ollama ACP harness event fallback", () => {
+  it.each([
+    ["acp-dsh", "ollama-cloud/deepseek-v4.1-flash", 0.0003],
+    ["acp-zcode", "ollama-cloud/glm-5.3", 0.0014],
+    ["acp-mirror", "ollama-cloud/beam", 0.000125],
+    ["acp-minimax-code", "ollama-cloud/minimax-m3", 0.0006],
+    ["acp-hermes-agent", "ollama-cloud/gemma4:31b", 0.00014],
+  ] as const)("prices %s fallback events for %s and ignores unqualified models", (providerId, model, expectedUsd) => {
+    const total = totals({ inputTokens: 1000, totalTokens: 1000 });
+    const build = (m: string, overrides: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> = {}) => {
+      const harness = harnessWithPrices(providerId, overrides);
+      const ledger = newLedger();
+      addRows(ledger, [request("go", m), usage(total)], harness);
+      return buildReport(ledgerEntries(ledger, providerId, harness), null);
+    };
+    const priced = build(model);
+    expect(priced.cost.total).toBeCloseTo(expectedUsd);
+    expect(priced.estimated).toBe(true);
+    const bare = build(model.replace("ollama-cloud/", ""));
+    expect(bare.cost.total).toBe(0);
+    expect(bare.estimated).toBe(false);
+    expect(build(model, { [model]: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 } }).cost.total).toBeCloseTo(0.005);
   });
 });

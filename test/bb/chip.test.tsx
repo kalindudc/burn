@@ -65,6 +65,8 @@ const FAMILY = {
   total: 49.97,
   calls: 581,
   estimated: false,
+  childCount: 2,
+  reportedChildCount: 2,
   children: [
     { threadId: "thr_cccccccc", title: "Kevin", cost: 8.92, calls: 105, running: false, model: null, estimated: false },
     { threadId: "thr_dddddddd", title: "Pedro", cost: 14.11, calls: 172, running: false, model: null, estimated: false },
@@ -95,6 +97,14 @@ describe("chipView", () => {
     expect(waiting.title).not.toMatch(/restart|\bpi\b/i);
   });
 
+  it("says Burn cannot find the session log of a thread that has finished a turn, and where it looked", () => {
+    const lost = view(answer({ report: null, reportedAt: null, missingLog: { searched: ["/data/bb/plugins/provider-pi/bridge-data/sessions", "/home/me/.bb/pi-bridge-sessions"] } }));
+    expect(lost).toMatchObject({ tone: "waiting", value: "—", suffix: null });
+    expect(lost.label).toBe("Thread cost: Burn cannot find this thread's session log. Click for details.");
+    expect(lost.title).toContain("Burn cannot find this thread's pi session log");
+    expect(lost.title).toContain("/data/bb/plugins/provider-pi/bridge-data/sessions, /home/me/.bb/pi-bridge-sessions");
+  });
+
   it("reads the same whether the figures come from pi's report or its session log", () => {
     expect(view(answer({ source: "log" })).title).toBe(view(answer()).title);
     expect(view(answer({ source: "log" })).title).not.toMatch(/restart|session log/i);
@@ -105,6 +115,12 @@ describe("chipView", () => {
       running: true,
       suffix: { kind: "delta", text: "+$0.31" },
     });
+  });
+
+  it("uses combined spending for a shared budget's tone, progress and tooltip", () => {
+    const got = view(answer({ budget: { amount: 6, source: "thread", includeChildren: true }, family: { ...FAMILY, total: 6.64, calls: 46 } }));
+    expect(got).toMatchObject({ tone: "over", progress: 1 });
+    expect(got.title).toContain("$6.64 of $6 including children");
   });
 
   it("follows the budget: a progress line and the budget in place of the delta, near and over", () => {
@@ -315,6 +331,7 @@ describe("Burn chip", () => {
       const slot = await renderChip(server);
       await vi.waitFor(async () => expect((await chipButton(slot)).dataset.running).toBe(""));
       expect(server.callsTo("usage")).toHaveLength(1);
+      await settle();
       running = false;
       await act(async () => {
         vi.advanceTimersByTime(WORKING_REFETCH_MS);
@@ -529,6 +546,20 @@ describe("the chip's popover", () => {
     expect(card.queryByTestId("estimated")).toBeNull();
   });
 
+  it.each([
+    [115, "115"],
+    [60, "60 of 115"],
+  ])("uses the family count when %i children have usage", async (reportedChildCount, count) => {
+    const family = {
+      ...FAMILY,
+      childCount: 115,
+      reportedChildCount,
+      children: Array.from({ length: 50 }, (_, i) => ({ ...FAMILY.children[0]!, threadId: `thr_${String(i).padStart(8, "0")}` })),
+    };
+    const card = await openCard(await renderChip(backend(() => answer({ family }))));
+    expect(card.getByTestId("with-children").textContent).toBe(`$49.97 with ${count} child threads`);
+  });
+
   it("marks a list-price estimate in the total and the family line, and says why", async () => {
     const slot = await renderChip(backend(() => answer({ report: sampleReport({ estimated: true }), family: { ...FAMILY, estimated: true } })));
     const card = await openCard(slot);
@@ -646,6 +677,8 @@ it("uses the server's family delta without changing the chip's own total", () =>
 
 it("refreshes and animates the family delta when only a known child reports", async () => {
  const current=answer();
+ current.family.childCount=1;
+ current.family.reportedChildCount=1;
  current.family.children=[{threadId:'thr_child000',title:'Worker',cost:1,calls:1,running:false,model:null,estimated:false}];
  current.family.total=5.82;
  const server=backend(()=>current);

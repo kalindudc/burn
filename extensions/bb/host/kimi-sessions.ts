@@ -4,12 +4,15 @@ import { join } from "node:path";
 import { listCost, OLLAMA_KIMI_PRICES, priceOf, type PriceOverrides, withPrices } from "../../../src/prices.js";
 import { buildReport, promptExcerpt, type EntryLike, type TokenParts, type UsageReport } from "../../../src/report.js";
 
-export const kimiSessionsDir = (home = homedir()): string => join(home, ".kimi-code", "sessions");
+export const kimiSessionsDir = (env: NodeJS.ProcessEnv = process.env, home = homedir()): string =>
+  join(env.KIMI_CODE_HOME?.trim() || join(home, ".kimi-code"), "sessions");
 const safeId = (id: string): boolean => /^session_[A-Za-z0-9_-]+$/.test(id);
 const obj = (value: unknown): Record<string, unknown> | null =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const validNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
+const optNumber = (value: unknown): number | null =>
+  value === undefined ? 0 : validNumber(value) ? value : null;
 type RecordRow =
   | { kind: "prompt"; at: number; text: string }
   | { kind: "usage"; at: number; model: string; tokens: TokenParts };
@@ -39,15 +42,18 @@ function consume(state: FileState, line: string, main: boolean): void {
       return v?.type === "text" && typeof v.text === "string";
     });
     state.rows.push({ kind: "prompt", at: row.time, text: promptExcerpt(blocks) });
-  } else if (row.type === "usage.record" && row.usageScope === "turn" && typeof row.model === "string") {
+  } else if (row.type === "usage.record" && typeof row.model === "string") {
+    // Count every usage.record scope ("turn", "session" compaction, "prediction", etc.); each request is written once by its agent.
     const u = obj(row.usage);
-    if (!u || ![u.inputOther, u.output, u.inputCacheRead, u.inputCacheCreation].every(validNumber)) {
+    const cacheRead = u ? optNumber(u.inputCacheRead) : null;
+    const cacheWrite = u ? optNumber(u.inputCacheCreation) : null;
+    if (!u || !validNumber(u.inputOther) || !validNumber(u.output) || cacheRead === null || cacheWrite === null) {
       state.partial = true;
       return;
     }
     state.rows.push({ kind: "usage", at: row.time, model: row.model, tokens: {
-      input: u.inputOther as number, output: u.output as number,
-      cacheRead: u.inputCacheRead as number, cacheWrite: u.inputCacheCreation as number,
+      input: u.inputOther, output: u.output,
+      cacheRead, cacheWrite,
     } });
   }
   if (state.rows.length > FILE_LIMIT) {

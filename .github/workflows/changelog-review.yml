@@ -1,0 +1,65 @@
+name: Changelog review
+
+'on':
+  # Fork PRs need a write token. Never check out or run PR code here.
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: changelog-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Request or dismiss changelog changes
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const params = { ...context.repo, pull_number: context.payload.pull_request.number };
+            const pageParams = { ...params, per_page: 100 };
+            const { data: pr } = await github.rest.pulls.get(params);
+            if (pr.state !== 'open') return;
+
+            let touchesChangelog = false;
+            let fileCount = 0;
+            for await (const { data: files } of github.paginate.iterator(github.rest.pulls.listFiles, pageParams)) {
+              fileCount += files.length;
+              if (files.some(file => file.filename === 'CHANGELOG.md' || file.previous_filename === 'CHANGELOG.md')) {
+                touchesChangelog = true;
+                break;
+              }
+            }
+            if (!touchesChangelog && fileCount < pr.changed_files) {
+              throw new Error('GitHub did not return the complete PR diff, so the changelog could not be checked.');
+            }
+
+            const marker = '<!-- burn:changelog-review -->';
+            const reviews = await github.paginate(github.rest.pulls.listReviews, pageParams);
+            const activeReviews = reviews.filter(review =>
+              review.state === 'CHANGES_REQUESTED' &&
+              review.user?.login === 'github-actions[bot]' &&
+              review.body?.includes(marker)
+            );
+            if (touchesChangelog) {
+              if (activeReviews.length === 0) {
+                await github.rest.pulls.createReview({
+                  ...params,
+                  event: 'REQUEST_CHANGES',
+                  body: 'Please drop the changes to `CHANGELOG.md`. The repository owner updates it for each new release.\n\n' + marker,
+                });
+              }
+              return;
+            }
+
+            for (const review of activeReviews) {
+              await github.rest.pulls.dismissReview({
+                ...params,
+                review_id: review.id,
+                message: 'The PR no longer changes CHANGELOG.md.',
+              });
+            }

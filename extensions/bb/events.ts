@@ -2,12 +2,15 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PriceOverrides } from "../../src/prices.js";
 import { buildReport, type UsageReport } from "../../src/report.js";
 import { harnessOf, harnessWithPrices } from "./harnesses.js";
+import { throttleByKey } from "./coalesce.js";
 import { addRows, type EventRow, type Ledger, type LedgerRecord, type LedgerState, ledgerEntries, USAGE_EVENTS } from "./ledger.js";
 
 /** bb's largest page of thread events. */
 const PAGE = 100;
 const REPORT_TTL_MS = 60_000;
-const CACHE_MAX = 1000;
+const CACHE_MAX = 5000;
+/** A working thread's events are read at most this often; the read at the window's end picks up the rest. */
+export const EVENT_READ_QUIET_MS = 3_000;
 
 // Append-only: bb.storage.migrate rejects an edited or reordered statement.
 const MIGRATIONS = [
@@ -23,6 +26,7 @@ export interface EventReader {
   /** Rebuild every held report, as after a price change. */
   invalidateAll(): void;
   forget(threadId: string): Promise<void>;
+  dispose(): void;
 }
 
 interface Held {
@@ -57,12 +61,22 @@ function reportFrom(ledger: Ledger, providerId: string, overrides: PriceOverride
  */
 export function createEventReader(
   bb: BbPluginApi,
-  opts: { onChange(threadIds: string[]): void; now?: () => number; overrides?: () => PriceOverrides },
+  opts: { onChange(threadIds: string[]): void; now?: () => number; overrides?: () => PriceOverrides; quietMs?: number },
 ): EventReader {
   const now = opts.now ?? Date.now;
   const held = new Map<string, Held>();
   const chains = new Map<string, Promise<unknown>>();
+  const inFlight = new Map<string, { gen: number; run: Promise<{ got: Held; changed: boolean }> }>();
   let migrated = false;
+  type DbHandle = ReturnType<typeof bb.storage.database>;
+  const makeStatements = (handle: DbHandle) => ({
+    selectLedger: handle.prepare("SELECT state FROM usage_ledgers WHERE thread_id = ?"),
+    selectRecords: handle.prepare("SELECT record FROM usage_records WHERE thread_id = ? ORDER BY n"),
+    insertRecord: handle.prepare("INSERT INTO usage_records (thread_id, n, record) VALUES (?, ?, ?)"),
+    upsertLedger: handle.prepare("INSERT INTO usage_ledgers (thread_id, state) VALUES (?, ?) ON CONFLICT (thread_id) DO UPDATE SET state = excluded.state"),
+  });
+  let cachedHandle: DbHandle | null = null;
+  let stmts: ReturnType<typeof makeStatements> | null = null;
   // Bumped by invalidateAll, so a read that started before a price change does not cache its old-price figures.
   let generation = 0;
 
@@ -72,13 +86,17 @@ export function createEventReader(
       bb.storage.migrate(handle, MIGRATIONS);
       migrated = true;
     }
-    return handle;
+    if (cachedHandle !== handle || stmts === null) {
+      cachedHandle = handle;
+      stmts = makeStatements(handle);
+    }
+    return { handle, stmts };
   }
 
   function load(threadId: string, providerId: string, overrides: PriceOverrides): Held {
-    const handle = db();
-    const row = handle.prepare("SELECT state FROM usage_ledgers WHERE thread_id = ?").get(threadId) as { state: string } | undefined;
-    const records = (handle.prepare("SELECT record FROM usage_records WHERE thread_id = ? ORDER BY n").all(threadId) as { record: string }[]).map(
+    const { stmts: s } = db();
+    const row = s.selectLedger.get(threadId) as { state: string } | undefined;
+    const records = (s.selectRecords.all(threadId) as { record: string }[]).map(
       (r) => JSON.parse(r.record) as LedgerRecord,
     );
     const state: LedgerState = row ? (JSON.parse(row.state) as LedgerState) : { afterSeq: null, at: null, model: null, sessions: {} };
@@ -87,12 +105,10 @@ export function createEventReader(
   }
 
   function save(threadId: string, ledger: Ledger, from: number): void {
-    const handle = db();
-    const insert = handle.prepare("INSERT INTO usage_records (thread_id, n, record) VALUES (?, ?, ?)");
-    const upsert = handle.prepare("INSERT INTO usage_ledgers (thread_id, state) VALUES (?, ?) ON CONFLICT (thread_id) DO UPDATE SET state = excluded.state");
+    const { handle, stmts: s } = db();
     handle.transaction(() => {
-      for (let n = from; n < ledger.records.length; n++) insert.run(threadId, n, JSON.stringify(ledger.records[n]));
-      upsert.run(threadId, JSON.stringify(ledger.state));
+      for (let n = from; n < ledger.records.length; n++) s.insertRecord.run(threadId, n, JSON.stringify(ledger.records[n]));
+      s.upsertLedger.run(threadId, JSON.stringify(ledger.state));
     })();
   }
 
@@ -138,25 +154,46 @@ export function createEventReader(
     return { got, changed: added !== null };
   }
 
-  /** Reads of one thread run one at a time, so none folds the same events twice. */
-  function read(threadId: string, providerId: string, overrides: PriceOverrides): Promise<{ got: Held; changed: boolean }> {
+  /** Reads of one thread run one at a time, and overlapping callers share an in-flight read. */
+  function read(threadId: string, providerId: string, overrides: PriceOverrides, reuseInFlight = false): Promise<{ got: Held; changed: boolean }> {
+    const current = inFlight.get(threadId);
+    if (reuseInFlight && current !== undefined && current.gen === generation) {
+      return current.run;
+    }
+    const gen = generation;
     const run = (chains.get(threadId) ?? Promise.resolve()).then(() => readNow(threadId, providerId, overrides));
+    const entry = { gen, run };
+    inFlight.set(threadId, entry);
     const tail = run.catch(() => undefined);
     chains.set(threadId, tail);
     void tail.then(() => {
       if (chains.get(threadId) === tail) chains.delete(threadId);
+      if (inFlight.get(threadId) === entry) inFlight.delete(threadId);
     });
     return run;
   }
 
-  bb.events.on("experimental_thread.events", async ({ thread }) => {
+  // Each read lists the thread's events on the bb server's one thread, so a working agent's
+  // once-a-second notices are folded into one read per quiet window.
+  const providers = new Map<string, string>();
+  let disposed = false;
+  const readSoon = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
+    const providerId = providers.get(threadId);
+    if (disposed || providerId === undefined) return;
+    return read(threadId, providerId, opts.overrides?.() ?? {}).then(
+      ({ changed }) => {
+        if (changed && !disposed) opts.onChange([threadId]);
+      },
+      (err: unknown) => {
+        if (!disposed) bb.log.warn(`reading the usage bb recorded for ${threadId} failed: ${message(err)}`);
+      },
+    );
+  });
+
+  bb.events.on("experimental_thread.events", ({ thread }) => {
     if (harnessOf(thread.providerId).reader !== "events") return;
-    try {
-      const { changed } = await read(thread.id, thread.providerId, opts.overrides?.() ?? {});
-      if (changed) opts.onChange([thread.id]);
-    } catch (err) {
-      bb.log.warn(`reading the usage bb recorded for ${thread.id} failed: ${message(err)}`);
-    }
+    remember(providers, thread.id, thread.providerId);
+    return readSoon(thread.id);
   });
 
   return {
@@ -165,7 +202,7 @@ export function createEventReader(
       let got = held.get(threadId);
       if (got === undefined || got.dirty || now() - got.checkedAt >= REPORT_TTL_MS) {
         try {
-          got = (await read(threadId, providerId, overrides)).got;
+          got = (await read(threadId, providerId, overrides, true)).got;
         } catch (err) {
           bb.log.warn(`reading the usage bb recorded for ${threadId} failed, so Burn shows the last figures it read: ${message(err)}`);
           got = held.get(threadId);
@@ -175,16 +212,25 @@ export function createEventReader(
       return { report: got.report, at: got.ledger.state.at ?? got.report.updatedAt };
     },
     invalidate(threadId) {
+      inFlight.delete(threadId);
       const got = held.get(threadId);
       if (got) got.dirty = true;
     },
     invalidateAll() {
       generation++;
+      inFlight.clear();
       held.clear();
     },
+    dispose() {
+      disposed = true;
+      readSoon.dispose();
+    },
     async forget(threadId) {
+      inFlight.delete(threadId);
       held.delete(threadId);
-      const handle = db();
+      providers.delete(threadId);
+      readSoon.cancel(threadId);
+      const { handle } = db();
       handle.transaction(() => {
         handle.prepare("DELETE FROM usage_records WHERE thread_id = ?").run(threadId);
         handle.prepare("DELETE FROM usage_ledgers WHERE thread_id = ?").run(threadId);

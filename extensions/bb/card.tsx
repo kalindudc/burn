@@ -20,6 +20,7 @@ import { budgetWords, type EffectiveBudget } from "./budgets.js";
 import { CallChart, callPoints, Meter, StackedBar } from "./charts.js";
 import { Button } from "./components/ui/button.js";
 import type { UsageAnswer } from "./contract.js";
+import { childUsageCount } from "./family.js";
 import { CheckIcon, CopyIcon, FlameIcon, GaugeIcon, PanelIcon } from "./icon.js";
 import { cn } from "./lib/utils.js";
 
@@ -40,6 +41,26 @@ export function WaitingNotice(): ReactNode {
         Burn shows a thread's cost after its first model call: from pi's session log in pi threads, from opencode's database in OpenCode threads, and from the usage bb records for other harnesses.
         Claude Code reports as each turn ends.
       </p>
+    </div>
+  );
+}
+
+/** A pi thread that finished a turn, but whose session log is not in any folder its machine searched. */
+export function MissingLogNotice({ searched }: { searched: readonly string[] }): ReactNode {
+  return (
+    <div className="flex flex-col gap-1 text-xs" data-testid="missing-log">
+      <div className="font-semibold text-warning-text">Burn cannot find this thread's session log</div>
+      <p className="text-muted-foreground">
+        The thread has finished a turn, but its machine has no pi session log for it in the folders Burn reads, so Burn cannot show its cost.
+        If bb keeps pi's sessions elsewhere, updating the Burn pi extension lets it tell Burn where.
+      </p>
+      {searched.length > 0 ? (
+        <ul className="font-mono text-[11px] break-all text-muted-foreground">
+          {searched.map((dir) => (
+            <li key={dir}>{dir}</li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }
@@ -189,9 +210,8 @@ export function Models({ report }: { report: UsageReport }): ReactNode {
 /** "$49.97 with 3 child threads", when any child thread has cost something. */
 export function familyLine(answer: UsageAnswer): string | null {
   const { family, report } = answer;
-  const count = family.children.length;
-  if (count === 0 || report === null || family.total <= report.cost.total) return null;
-  return `${formatAmount(family.total, family.estimated)} with ${count} child ${count === 1 ? "thread" : "threads"}`;
+  if (family.reportedChildCount === 0 || report === null || family.total <= report.cost.total) return null;
+  return `${formatAmount(family.total, family.estimated)} with ${childUsageCount(family)} child ${family.childCount === 1 ? "thread" : "threads"}`;
 }
 
 const updatedText = (answer: UsageAnswer | null, now: number): string =>
@@ -284,7 +304,7 @@ export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onO
       </div>
       {report === null ? (
         <div className="px-3 py-2.5">
-          <WaitingNotice />
+          {answer?.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : <WaitingNotice />}
         </div>
       ) : (
         <>
@@ -308,7 +328,7 @@ export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onO
             <div className="mt-1 text-[11px] text-muted-foreground tabular-nums" data-testid="agents-line">
               Subagents · {agentLabel(report.agents)}
             </div>
-            {isTokenOnly(report) ? null : <BudgetStatus cost={report.cost.total} budget={budget} onSet={() => setEditing(true)} />}
+            {isTokenOnly(report) ? null : <BudgetStatus cost={budget?.includeChildren ? answer!.family.total : report.cost.total} budget={budget} onSet={() => setEditing(true)} />}
             {report.stoppedAt !== null ? (
               <div className="mt-2">
                 <StoppedNotice stoppedAt={report.stoppedAt} budget={budget} />

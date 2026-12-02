@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginSettingDescriptors } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginAgentToolResult, PluginSettingDescriptors } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { budgetState, EXPENSIVE_MIN_USD, EXPENSIVE_MULTIPLE, shouldStop } from "../../src/budget.js";
 import { applyDiscounts, DISCOUNT_MAX, DISCOUNT_MIN, NO_DISCOUNTS, sameDiscounts } from "../../src/discounts.js";
@@ -8,9 +8,9 @@ import { buildReport, type UsageReport } from "../../src/report.js";
 import type { UsageReply } from "../../src/wire.js";
 import { ALERT_CHANNEL } from "./alerts.js";
 import { effectiveBudget, type OwnBudget, policyFor, positiveOrNull } from "./budgets.js";
-import { BUDGET_MAX, type CostRow, type Family, rpcContract } from "./contract.js";
+import { BUDGET_MAX, budgetAmountSchema, budgetTargetSchema, type CostRow, type Family, rpcContract } from "./contract.js";
 import { createThreadDirectory, type ThreadRow } from "./directory.js";
-import { budgetKey, logKey, REPORT_PREFIX, reportKey, SETTINGS_COPY_KEY, stoppedKey } from "./keys.js";
+import { BUDGET_PREFIX, budgetKey, logKey, REPORT_PREFIX, reportKey, SETTINGS_COPY_KEY, stoppedKey } from "./keys.js";
 import { alertEvents, alertFor } from "./notify.js";
 import { discountsOf } from "./prefs.js";
 import { type Stored, storedSchema, usageEnvelopeSchema } from "./schema.js";
@@ -24,10 +24,18 @@ export { rpcContract } from "./contract.js";
 
 // The report is stored as one plugin KV value, which bb caps at 256 KiB.
 const REPORT_MAX_BYTES = 240 * 1024;
-const MAX_THREADS = 500;
+// Per-thread caches hold every thread a busy bb has, not just the newest few hundred: an evicted entry costs a KV read and a parse on the next pass.
+const MAX_THREADS = 5000;
+/** How long a computed cost row is served without recomputing when no change about its thread arrived. */
+const ROW_TTL_MS = 60_000;
+
 const TITLE_TTL_MS = 60_000;
-const CHILDREN_MAX = 50;
+const CHILD_DETAIL_LIMIT = 50;
 const UNTITLED = "Untitled thread";
+const TARGET_UNAVAILABLE = "Budget target unavailable.";
+const STALE_BUDGET = "The budget or its family changed. Read its current status and try again.";
+const toolError = (text: string): PluginAgentToolResult => ({ isError: true, content: [{ type: "text", text }] });
+const budgetScope = (budget: { includeChildren?: boolean } | null): "family" | "thread" => budget?.includeChildren ? "family" : "thread";
 /** A pi report this recent means the thread's Burn pi extension is reporting. */
 const PI_FRESH_MS = 2 * 60_000;
 /** How long an answer waits for hosts; a slower host's figures arrive as a usage signal. */
@@ -88,7 +96,7 @@ export const SETTINGS = {
     type: "boolean",
     label: "Stop a thread at its budget",
     description:
-      "Off by default: Burn never stops a thread unless you turn this on. When on, Burn stops the run whose cost crosses the thread's budget: in a pi thread with the Burn pi extension, the extension stops the run itself; otherwise Burn stops the thread's current work through bb. Claude Code threads are not stopped, because their cost arrives only as each turn ends. Send another prompt to continue; Burn does not stop a thread that is already over its budget again.",
+      "Off by default. When on, Burn stops the current work through bb when its discounted cost crosses a budget set in bb, including for pi threads. Claude Code threads are not stopped, because their cost arrives only as each turn ends. Send another prompt to continue; Burn does not stop a thread that is already over its budget again.",
     default: false,
   },
   flagOverBudget: {
@@ -107,7 +115,7 @@ export const SETTINGS = {
     type: "string",
     label: "Price overrides (JSON)",
     description:
-      "Rates in dollars per million tokens for models the built-in list does not price, such as router aliases or contract rates: {\"model-id\": {\"input\": 3, \"output\": 15, \"cacheRead\": 0.3, \"cacheWrite\": 3.75}}. Cache reads and writes default to 0. An override replaces that model's built-in row, including any long-context tier. Applies to Claude Code and Codex threads, whose tokens Burn prices; pi and OpenCode threads use the cost their harness recorded.",
+      "Rates in dollars per million tokens for models the built-in list does not price, such as router aliases or contract rates: {\"model-id\": {\"input\": 3, \"output\": 15, \"cacheRead\": 0.3, \"cacheWrite\": 3.75}}. Cache reads and writes default to 0. An override replaces that model's built-in row, including any long-context tier. Applies to Claude Code, Codex, and Antigravity threads (they take precedence over models.dev), whose tokens Burn prices; pi and OpenCode threads use the cost their harness recorded.",
     default: "",
     experimental_multiline: true,
     experimental_schema: z
@@ -149,7 +157,7 @@ export const SETTINGS = {
   },
 } satisfies PluginSettingDescriptors;
 
-const ownBudgetSchema = z.object({ budget: z.number().finite().positive().nullable() });
+const ownBudgetSchema = z.object({ budget: z.number().finite().positive().nullable(), includeChildren: z.boolean().optional() });
 const stoppedSchema = z.object({ at: z.number() });
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -205,6 +213,7 @@ interface Resolved {
   report: UsageReport;
   source: "pi" | "log" | "events";
   at: number;
+  recorded: boolean;
 }
 
 // A thread born after the plugin loaded has nothing earlier to be quiet about.
@@ -212,6 +221,7 @@ const EMPTY = buildReport([], null);
 
 /** A report a POST just stored, used in place of the latest when looking at that POST. */
 type Pinned = { threadId: string; stored: Stored };
+type BudgetRecord = { budget: OwnBudget; includeChildren: boolean };
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define(SETTINGS);
@@ -242,13 +252,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const directory = createThreadDirectory(bb);
   // null: the thread has no stored report, so it is not read from KV again.
   const reports = new Map<string, Stored | null>();
-  const budgets = new Map<string, OwnBudget>();
+  const budgets = new Map<string, BudgetRecord>();
+  const observedFamilies = new Map<string, UsageReport>();
   const titles = new Map<string, { title: string | null; at: number }>();
   const observed = new Map<string, UsageReport>();
   const stops = new Map<string, number | null>();
   // Assigned once the read handlers exist: a figure that changed must not be answered from a pass that started before it.
   let readsChanged: (threadIds?: readonly string[]) => void = () => undefined;
   let observing: Promise<void> = Promise.resolve();
+  let familyGeneration = 0;
+  type DelegationQuote = { ids: Set<string>; stale: boolean };
+  const delegationQuotes = new Set<DelegationQuote>();
   let missingTokenWarned = false;
   let disposed = false;
   let dailyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -261,7 +275,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   });
   const usageSecret = await ensureUsageSecret(bb);
   let priceOverrides: PriceOverrides = readPriceOverrides((await settings.get()).priceOverrides);
-  const source = createReportSource(bb, { onChange: changed, threads: directory, overrides: () => priceOverrides });
+  const source = createReportSource(bb, {
+    onChange: changed,
+    threads: directory,
+    overrides: () => priceOverrides,
+    sessionFileOf: async (threadId) => (await load(threadId))?.sessionFile ?? null,
+  });
   bb.onDispose(() => source.dispose());
   settings.onChange((next) => {
     const overrides = readPriceOverrides(next.priceOverrides);
@@ -306,9 +325,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * what a log cannot know: pi's own budget, when pi stopped a run, and the
    * context window. Whether it is working comes from bb.
    */
-  async function resolveMany(threadIds: readonly string[], pinned?: Pinned, prices: "settings" | "list" = "settings"): Promise<Map<string, Resolved>> {
+  async function resolveMany(threadIds: readonly string[], pinned?: Pinned, prices: "settings" | "list" = "settings", waitForReports = false): Promise<Map<string, Resolved>> {
     const ids = [...new Set(threadIds)];
-    const [logs, values] = await Promise.all([source.reportsOf(ids, { deadlineMs: HOST_WAIT_MS }), settings.get()]);
+    const [logs, values] = await Promise.all([source.reportsOf(ids, waitForReports ? {} : { deadlineMs: HOST_WAIT_MS }), settings.get()]);
     const discounts = prices === "list" ? NO_DISCOUNTS : discountsOf(values);
     const out = new Map<string, Resolved>();
     await eachLimit(ids, 32, async (threadId) => {
@@ -333,7 +352,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           discounts,
         );
         const fromPi = stored !== null && Date.now() - stored.at < PI_FRESH_MS;
-        out.set(threadId, { report, source: fromPi ? "pi" : (log?.source ?? "log"), at: Math.max(log?.at ?? 0, stored?.at ?? 0) });
+        out.set(threadId, { report, source: fromPi ? "pi" : (log?.source ?? "log"), at: Math.max(log?.at ?? 0, stored?.at ?? 0), recorded: log !== undefined && !log.stale });
     });
     return out;
   }
@@ -353,17 +372,22 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * not list (one created since the last listing); every thread that reported
    * when bb cannot list them.
    */
-  async function threadsWhere(keep: (thread: ThreadRow) => boolean): Promise<string[]> {
-    const reported = (await bb.storage.kv.list(REPORT_PREFIX)).map((key) => key.slice(REPORT_PREFIX.length));
+  async function threadsWhere(keep: (thread: ThreadRow) => boolean, listed?: readonly string[]): Promise<string[]> {
+    const reported = listed ?? (await reportedIds());
     let rows: ThreadRow[];
     try {
       rows = await directory.all();
     } catch (err) {
       bb.log.warn(`listing threads failed, so only reporting threads count: ${message(err)}`);
-      return reported;
+      return [...reported];
     }
     const known = new Set(rows.map((t) => t.id));
     return [...rows.filter(keep).map((t) => t.id), ...reported.filter((id) => !known.has(id))];
+  }
+
+  /** The threads with a report their pi sent, from the KV keys alone. */
+  async function reportedIds(): Promise<string[]> {
+    return (await bb.storage.kv.list(REPORT_PREFIX)).map((key) => key.slice(REPORT_PREFIX.length));
   }
 
   /** Reports of every thread that may have spent since `since`: active since then, or running now. */
@@ -373,28 +397,37 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return { entries: reportsIn(resolved, ids).map(({ id, report }) => ({ threadId: id, report })), reading: source.reading(ids) };
   }
 
-  async function ownBudget(threadId: string): Promise<OwnBudget> {
-    if (budgets.has(threadId)) return budgets.get(threadId);
+  async function ownBudget(threadId: string): Promise<BudgetRecord> {
+    const cached = budgets.get(threadId);
+    if (cached) return cached;
     const raw = await bb.storage.kv.get<unknown>(budgetKey(threadId));
+    const newer = budgets.get(threadId);
+    if (newer) return newer;
     let own: OwnBudget;
+    let includeChildren = false;
     if (raw !== undefined) {
       const parsed = ownBudgetSchema.safeParse(raw);
-      if (parsed.success) own = parsed.data.budget;
-      else await bb.storage.kv.delete(budgetKey(threadId));
+      if (parsed.success) {
+        own = parsed.data.budget;
+        includeChildren = own !== null && parsed.data.includeChildren === true;
+      } else await bb.storage.kv.delete(budgetKey(threadId));
     }
-    remember(budgets, threadId, own);
-    return own;
+    const record = { budget: own, includeChildren };
+    remember(budgets, threadId, record);
+    return record;
   }
 
   type Values = Awaited<ReturnType<typeof settings.get>>;
 
   async function budgetOf(threadId: string, report: UsageReport | null, values?: Values) {
     const { threadBudget } = values ?? (await settings.get());
-    return effectiveBudget(await ownBudget(threadId), threadBudget, report?.budget ?? null);
+    const own = await ownBudget(threadId);
+    return effectiveBudget(own.budget, threadBudget, report?.budget ?? null, own.includeChildren);
   }
 
   async function policyOf(threadId: string) {
-    return policyFor(await ownBudget(threadId), await settings.get());
+    const own = await ownBudget(threadId);
+    return policyFor(own.budget, await settings.get(), own.includeChildren);
   }
 
   /** The thread's title, cached briefly; null when bb cannot say (the failure is logged once per TTL). */
@@ -412,12 +445,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return title;
   }
 
+  async function listedDescendants(threadIds: readonly string[], signal?: AbortSignal): Promise<Map<string, string[]>> {
+    // Archived and hidden children still cost money, and thread-spend counts them too.
+    const descendants = new Map<string, string[]>();
+    for (let start = 0; start < threadIds.length; start += 200) {
+      const { threads } = await bb.sdk.threads.experimental_listDescendants({ threadIds: threadIds.slice(start, start + 200), includeArchived: true, includeHidden: true, ...(signal ? { signal } : {}) });
+      for (const thread of threads) descendants.set(thread.threadId, thread.descendantIds);
+    }
+    return descendants;
+  }
+
   async function descendantsOf(threadIds: readonly string[], strict = false): Promise<Map<string, string[]>> {
     try {
-      // Archived and hidden children still cost money, and thread-spend counts them too.
-      const { threads } = await bb.sdk.threads.experimental_listDescendants({ threadIds, includeArchived: true, includeHidden: true });
-      const rows = await directory.all();
-      return new Map(threads.map((t) => [t.threadId, withOwnedThreads(t.threadId, t.descendantIds, rows)]));
+      const [rows, descendants] = await Promise.all([directory.all(), listedDescendants(threadIds)]);
+      for (const [id, children] of descendants) descendants.set(id, withOwnedThreads(id, children, rows));
+      return descendants;
     } catch (err) {
       bb.log.warn(`listing the child threads of ${threadIds.length} thread(s) failed: ${message(err)}`);
       if (strict) throw err;
@@ -425,11 +467,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     }
   }
 
-  async function familyOf(report: UsageReport | null, reported: { id: string; report: UsageReport }[]): Promise<Family> {
+  async function familyOf(report: UsageReport | null, reported: { id: string; report: UsageReport }[], childCount: number): Promise<Family> {
     const total = reported.reduce((sum, c) => sum + c.report.cost.total, report?.cost.total ?? 0);
     const calls = reported.reduce((sum, c) => sum + c.report.calls, report?.calls ?? 0);
     const estimated = (report?.estimated ?? false) || reported.some((c) => c.report.estimated);
-    const costliest = reported.sort((a, b) => b.report.cost.total - a.report.cost.total).slice(0, CHILDREN_MAX);
+    const costliest = reported.sort((a, b) => b.report.cost.total - a.report.cost.total).slice(0, CHILD_DETAIL_LIMIT);
     const children = await Promise.all(
       costliest.map(async ({ id, report: r }) => ({
         threadId: id,
@@ -449,7 +491,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     // Family consumers need only a total; individual rows stay with each displayed thread.
     const agentRows = rows.length ? [{ id: "family-total", calls: rows.reduce((n, r) => n + r.calls, 0), cost, estimated: rows.some(r => r.estimated) }] : [];
     const agents = { coverage: all.every(r => r?.agents?.coverage === "available") ? "available" as const : "partial" as const, rows: agentRows, count: rows.length };
-    return { total, calls, estimated, children, agents };
+    return { total, calls, estimated, childCount, reportedChildCount: reported.length, children, agents };
   }
 
   async function costRow(threadId: string, report: UsageReport | null, children: { id: string; report: UsageReport }[], values: Values): Promise<CostRow> {
@@ -461,7 +503,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       label: report ? usageLabel(report) : null,
       familyCost: children.length > 0 ? children.reduce((sum, c) => sum + c.report.cost.total, cost) : null,
       budget,
-      state: budgetState(cost, budget?.amount),
+      state: budgetState(budget?.includeChildren ? children.reduce((sum, c) => sum + c.report.cost.total, cost) : cost, budget?.amount),
       estimated: (report?.estimated ?? false) || children.some((c) => c.report.estimated),
     };
   }
@@ -469,6 +511,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const spendDeps: SpendDeps = {
     bb,
     budgetOf: async (threadId, report) => (await budgetOf(threadId, report))?.amount ?? null,
+    budgetCosts: async (entries) => {
+      const shared = (await Promise.all(entries.map(async ({ threadId, report }) => (await budgetOf(threadId, report))?.includeChildren ? threadId : null))).filter(id => id !== null);
+      const costs = new Map<string, number>();
+      if (shared.length === 0) return costs;
+      const descendants = await descendantsOf(shared, true);
+      const resolved = await resolveMany([...shared, ...[...descendants.values()].flat()]);
+      for (const id of shared) costs.set(id, budgetReport(resolved, [id, ...(descendants.get(id) ?? [])]).cost.total);
+      return costs;
+    },
     dailyBudget: async () => positiveOrNull((await settings.get()).dailyBudget),
     reports: threadReports,
     descendantsOf: ids => descendantsOf(ids, true),
@@ -485,36 +536,35 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
 
   /** Publishes the toasts a change in a thread's figures earns. */
-  async function announce(threadId: string, prev: UsageReport, next: UsageReport, values: Values): Promise<void> {
-    const budget = (await budgetOf(threadId, next, values))?.amount ?? null;
-    const events = alertEvents(prev, next, { budget, budgetAlerts: values.budgetAlerts, notifyExpensiveTurn: values.notifyExpensiveTurn });
+  async function announce(threadId: string, prev: UsageReport, next: UsageReport, values: Values, family = false): Promise<void> {
+    const effective = await budgetOf(threadId, next, values);
+    const budget = !family && effective?.includeChildren ? null : effective?.amount ?? null;
+    const events = alertEvents(prev, next, { budget, budgetAlerts: values.budgetAlerts, notifyExpensiveTurn: !family && values.notifyExpensiveTurn });
     if (events.length === 0) return;
     const title = (await titleOf(threadId)) ?? UNTITLED;
-    for (const event of events) bb.realtime.publish(ALERT_CHANNEL, alertFor(event, threadId, title, Date.now()));
+    for (const event of events) bb.realtime.publish(ALERT_CHANNEL, alertFor(event, threadId, title, Date.now(), family));
   }
 
-  /**
-   * The server's stop, for a thread without the Burn pi extension: only with the
-   * stop setting on, while bb says the thread is working, for the change that
-   * crosses its budget. A thread whose extension has reported is left to it: the
-   * extension stops its own run from the policy in each reply, and bb's stop,
-   * which also releases the thread's runtime, must not race it.
-   */
-  async function stopAtBudget(threadId: string, prev: UsageReport, next: UsageReport, values: Values): Promise<void> {
+  async function stopAtBudget(threadId: string, prev: UsageReport, next: UsageReport, values: Values, stopped: Set<string>): Promise<void> {
     if (!values.stopAtBudget || !next.running) return;
+    const cap = await budgetOf(threadId, next, values);
+    // A legacy Pi-only cap is display data, not a budget set in BB.
+    if (!cap || cap.source === "pi" || cap.includeChildren) return;
+    if (!shouldStop({ ...values, budget: cap.amount }, prev.cost.total, next.cost.total)) return;
     // A harness that reports a turn as it ends has nothing left to stop.
     if (!(await source.harnessOf(threadId))?.perCall) return;
-    const policy = policyFor(await ownBudget(threadId), values);
-    if (!shouldStop(policy, prev.cost.total, next.cost.total)) return;
-    // A stored report older than PI_FRESH_MS means no extension is reporting now, so bb's stop owns the thread again.
-    const reportedByPi = await load(threadId);
-    if (reportedByPi !== null && Date.now() - reportedByPi.at < PI_FRESH_MS) return;
+    await stopThread(threadId, cap.amount, stopped);
+  }
+
+  async function stopThread(threadId: string, budget: number | null, stopped: Set<string>): Promise<void> {
+    if (stopped.has(threadId)) return;
     try {
       await bb.sdk.threads.stop({ threadId });
     } catch (err) {
       bb.log.warn(`stopping ${threadId} at its budget failed: ${message(err)}`);
       return;
     }
+    stopped.add(threadId);
     const at = Date.now();
     remember(stops, threadId, at);
     const held = observed.get(threadId);
@@ -526,13 +576,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     }
     const title = (await titleOf(threadId)) ?? UNTITLED;
     readsChanged([threadId]);
-    bb.realtime.publish(ALERT_CHANNEL, alertFor({ kind: "stopped", stoppedAt: at, budget: policy.budget }, threadId, title, at));
+    bb.realtime.publish(ALERT_CHANNEL, alertFor({ kind: "stopped", stoppedAt: at, budget }, threadId, title, at));
   }
 
   async function look(threadIds: readonly string[], pinned?: Pinned): Promise<void> {
     // observed keeps list prices, so both figures get the same discounts and a changed setting is never spend.
-    const [resolved, values] = await Promise.all([resolveMany(threadIds, pinned, "list"), settings.get()]);
+    const [affected, values] = await Promise.all([ancestorsOf(threadIds), settings.get()]);
+    const shared = (await Promise.all(affected.map(async id => (await budgetOf(id, null, values))?.includeChildren ? id : null))).filter(id => id !== null);
+    const descendants = shared.length ? await descendantsOf(shared, true) : new Map<string, string[]>();
+    const resolved = await resolveMany([...threadIds, ...shared, ...[...descendants.values()].flat()], pinned, "list", shared.length > 0);
     const discounts = discountsOf(values);
+    const stopped = new Set<string>();
     for (const threadId of threadIds) {
       const atList = resolved.get(threadId)?.report;
       if (!atList) continue;
@@ -543,10 +597,50 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (seen !== null && prev !== null && (atList.cost.total < seen.cost.total || next.cost.total < prev.cost.total)) continue;
       remember(observed, threadId, atList);
       if (prev === null) continue;
-      await stopAtBudget(threadId, prev, next, values);
+      await stopAtBudget(threadId, prev, next, values, stopped);
       await announce(threadId, prev, next, values);
     }
+    for (const threadId of shared) {
+      const ids = [threadId, ...(descendants.get(threadId) ?? [])];
+      const atList = budgetReport(resolved, ids);
+      const seen = observedFamilies.get(threadId) ?? (atList.startedAt >= loadedAt ? EMPTY : null);
+      const next = applyDiscounts(atList, discounts);
+      const prev = seen === null ? null : applyDiscounts(seen, discounts);
+      if (seen !== null && prev !== null && (atList.cost.total < seen.cost.total || next.cost.total < prev.cost.total)) continue;
+      remember(observedFamilies, threadId, atList);
+      if (prev === null) continue;
+      const budget = (await budgetOf(threadId, null, values))?.amount ?? null;
+      if (shouldStop({ budget, stopAtBudget: values.stopAtBudget, notifyExpensiveTurn: false }, prev.cost.total, next.cost.total)) {
+        for (const id of ids) {
+          if (await source.running(id) && (await source.harnessOf(id))?.perCall) await stopThread(id, budget, stopped);
+        }
+      }
+      await announce(threadId, prev, next, values, true);
+    }
     checkDailySoon();
+  }
+
+  function budgetReport(resolved: Map<string, Resolved>, ids: readonly string[]): UsageReport {
+    const reports = reportsIn(resolved, ids).map(r => r.report);
+    const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    for (const report of reports) for (const key of Object.keys(cost) as (keyof typeof cost)[]) cost[key] += report.cost[key];
+    return { ...EMPTY, cost, startedAt: Math.min(...reports.map(r => r.startedAt)), estimated: reports.some(r => r.estimated) };
+  }
+
+  async function ancestorsOf(threadIds: readonly string[]): Promise<string[]> {
+    const about = new Set(threadIds);
+    const rows = await directory.all();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const row of rows) if (about.has(row.id)) {
+        for (const parent of [row.parentThreadId, row.lifecycleOwnerThreadId]) if (parent && !about.has(parent)) {
+          about.add(parent);
+          grew = true;
+        }
+      }
+    }
+    return [...about];
   }
 
   /** Checks the daily budget now, or DAILY_CHECK_MS after the last check, so a burst of changes checks it once. */
@@ -577,8 +671,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * already over its budget stays quiet; a newer thread starts from nothing.
    */
   function observe(threadIds: readonly string[], pinned?: Pinned): Promise<void> {
-    const run = observing.then(() => (disposed ? undefined : look(threadIds, pinned)));
-    observing = run.catch(() => undefined);
+    return withBudgetOrder(async () => { if (!disposed) await look(threadIds, pinned); });
+  }
+
+  function withBudgetOrder<T>(work: () => Promise<T>): Promise<T> {
+    const run = observing.then(work);
+    observing = run.then(() => undefined, () => undefined);
     return run;
   }
 
@@ -591,8 +689,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   });
 
   /** The source's news: a host saw these threads' logs change, or bb says they started or stopped working. */
-  function changed(threadIds: string[]): void {
-    observe(threadIds)
+  function changed(threadIds: string[], pinned?: Pinned): void {
+    for (const quote of delegationQuotes) if (threadIds.some(id => quote.ids.has(id))) quote.stale = true;
+    observe(threadIds, pinned)
       .catch((err: unknown) => {
         if (!disposed) bb.log.warn(`looking at the new figures of ${threadIds.length} thread(s) failed: ${message(err)}`);
       })
@@ -613,7 +712,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         } catch { readsChanged(); bb.realtime.publish("usage", {}); }
         if (!disposed) {
           readsChanged([...about]);
-          for (const threadId of about) bb.realtime.publish("usage", { threadId });
+          for (const threadId of about) if (threadId !== pinned?.threadId) bb.realtime.publish("usage", { threadId });
         }
       });
   }
@@ -629,49 +728,113 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         budgetOf(threadId, report),
         policyOf(threadId),
         titleOf(threadId),
-        familyOf(report, reportsIn(resolved, descendants)),
+        familyOf(report, reportsIn(resolved, descendants), descendants.length),
       ]);
       if (report) {
         family.lastTurnCost = spawnedTurnCost(threadId, report.turns.at(-1)?.at, report.lastTurnCost,
           reportsIn(resolved, descendants), await directory.all().catch(() => []));
       }
-      return { report, source: own?.source ?? null, reportedAt: own?.at ?? null, title, budget, policy, family };
+      return { report, source: own?.source ?? null, reportedAt: own?.at ?? null, title, budget, policy, family, missingLog: report === null ? source.missingLog(threadId) : null };
     },
   );
+  // The cost rows already worked out. A change about a thread drops its row (changed() also names its parents, whose family total moves);
+  // anything wider (settings, the thread list) drops them all. A row computed while a change about it arrived is not kept.
+  // `sources` is the report source's version of each thread the row was built from, which moves when the source drops what it read.
+  const rows = new Map<string, { row: CostRow; at: number; sources: [string, number][] }>();
+  const sourcesCurrent = (held: { sources: [string, number][] }): boolean => held.sources.every(([id, v]) => source.version(id) === v);
+  const rowVersions = new Map<string, number>();
+  let rowsEpoch = 0;
+  function dropRows(threadIds?: readonly string[]): void {
+    if (threadIds === undefined) {
+      rows.clear();
+      rowsEpoch++;
+      return;
+    }
+    for (const id of threadIds) {
+      rows.delete(id);
+      remember(rowVersions, id, (rowVersions.get(id) ?? 0) + 1);
+    }
+  }
   const costsRead = coalesce(
     ({ threadIds }: { threadIds: string[] }) => JSON.stringify(threadIds),
     async ({ threadIds }) => {
-      const [descendants, values] = await Promise.all([descendantsOf(threadIds), settings.get()]);
-      const resolved = await resolveMany([...threadIds, ...[...descendants.values()].flat()]);
-      return {
-        threads: await Promise.all(
-          threadIds.map((id) => costRow(id, resolved.get(id)?.report ?? null, reportsIn(resolved, descendants.get(id) ?? []), values)),
-        ),
-      };
+      const now = Date.now();
+      // Rows held now are answered from this copy: a change while the rest are worked out drops them from `rows`.
+      const kept = new Map<string, CostRow>();
+      const missing = [...new Set(threadIds.filter((id) => {
+        const held = rows.get(id);
+        const stale = held === undefined || now - held.at >= ROW_TTL_MS || !sourcesCurrent(held);
+        if (!stale) kept.set(id, held.row);
+        return stale;
+      }))];
+      const fresh = new Map<string, CostRow>();
+      if (missing.length > 0) {
+        const epoch = rowsEpoch;
+        const versions = new Map(missing.map((id) => [id, rowVersions.get(id) ?? 0]));
+        // A failed child listing answers without children this once, but its rows are not kept, so the next call lists again.
+        let listed = true;
+        const [descendants, values] = await Promise.all([
+          descendantsOf(missing, true).catch(() => {
+            listed = false;
+            return new Map<string, string[]>();
+          }),
+          settings.get(),
+        ]);
+        const sourceVersions = new Map(missing.map((id) => [id, [id, ...(descendants.get(id) ?? [])].map((t): [string, number] => [t, source.version(t)])]));
+        const resolved = await resolveMany([...missing, ...[...descendants.values()].flat()]);
+        await Promise.all(
+          missing.map(async (id) => {
+            const row = await costRow(id, resolved.get(id)?.report ?? null, reportsIn(resolved, descendants.get(id) ?? []), values);
+            fresh.set(id, row);
+            if (listed && epoch === rowsEpoch && (rowVersions.get(id) ?? 0) === versions.get(id)) remember(rows, id, { row, at: now, sources: sourceVersions.get(id) ?? [] });
+          }),
+        );
+      }
+      return { threads: threadIds.map((id) => (fresh.get(id) ?? kept.get(id)) as CostRow) };
     },
   );
   const overBudgetRead = coalesce(
     () => "all",
     async () => {
       // The sidebar shows no archived thread, so none is read for its flag.
-      const ids = await threadsWhere((t) => t.archivedAt === null);
-      const [resolved, values] = await Promise.all([resolveMany(ids), settings.get()]);
+      const values = await settings.get();
+      const reported = await reportedIds();
+      let ids = [...new Set(await threadsWhere((t) => t.archivedAt === null, reported))];
+      // Without the Thread budget setting, only a thread with its own budget or one its pi reported can be over:
+      // the rest are not read at all, so a sidebar refresh no longer resolves every thread's figures.
+      if (positiveOrNull(values.threadBudget) === null) {
+        const own = (await bb.storage.kv.list(BUDGET_PREFIX)).map((key) => key.slice(BUDGET_PREFIX.length));
+        const candidates = new Set([...own, ...reported]);
+        ids = ids.filter((id) => candidates.has(id));
+      }
+      const shared = (await Promise.all(ids.map(async id => (await budgetOf(id, null, values))?.includeChildren ? id : null))).filter(id => id !== null);
+      const descendants = shared.length ? await descendantsOf(shared, true) : new Map<string, string[]>();
+      const resolved = await resolveMany([...ids, ...[...descendants.values()].flat()]);
       const rows = await Promise.all(
-        reportsIn(resolved, ids).map(async ({ id: threadId, report }) => {
+        ids.map(async (threadId) => {
+          const report = resolved.get(threadId)?.report ?? null;
           const budget = await budgetOf(threadId, report, values);
-          const cost = report.cost.total;
+          const spending = budget?.includeChildren ? budgetReport(resolved, [threadId, ...(descendants.get(threadId) ?? [])]) : report;
+          const cost = spending?.cost.total ?? 0;
           return budget !== null && budgetState(cost, budget.amount) === "over"
-            ? { threadId, cost, budget: budget.amount, estimated: report.estimated }
+            ? { threadId, cost, budget: budget.amount, estimated: spending?.estimated ?? false }
             : null;
         }),
       );
       return { threads: rows.filter((r) => r !== null) };
     },
   );
+  // A row carries the thread's budget and state, which the Thread budget setting (and others) decide: any settings change drops them all.
+  settings.onChange((next, prev) => {
+    if (disposed || JSON.stringify(next) === JSON.stringify(prev)) return;
+    dropRows();
+    costsRead.invalidate();
+  });
   const spendHandlers = createSpendHandlers(spendDeps);
   const spendRead = coalesce((input) => JSON.stringify(input), spendHandlers.spend);
   readsChanged = (threadIds) => {
     if (threadIds === undefined) {
+      dropRows();
       usageRead.invalidate();
       costsRead.invalidate();
       overBudgetRead.invalidate();
@@ -679,6 +842,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return;
     }
     if (threadIds.length === 0) return;
+    dropRows(threadIds);
     usageRead.invalidate((key) => threadIds.some((id) => key.startsWith(`${id}:`)));
     // A cost row includes the thread's family, so a change in any family member can move it.
     costsRead.invalidate();
@@ -686,17 +850,37 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     spendRead.invalidate();
   };
 
+  // Both writers install the baseline with the cap, without reading reports in the queue.
+  async function writeBudget(threadId: string, budget: number | null | "default", baseline: UsageReport | null) {
+    const shared = baseline !== null;
+    if (budget === "default") await bb.storage.kv.delete(budgetKey(threadId));
+    else await bb.storage.kv.set(budgetKey(threadId), { budget, ...(shared ? { includeChildren: true } : {}) });
+    if (baseline) remember(observedFamilies, threadId, baseline);
+    else observedFamilies.delete(threadId);
+    remember(budgets, threadId, { budget: budget === "default" ? undefined : budget, includeChildren: shared });
+    readsChanged([threadId]);
+    bb.realtime.publish("usage", { threadId });
+  }
+
   bb.rpc.register(rpcContract, {
     // A burst of usage signals for one thread (or its children) must not start a family read per signal.
     usage: usageRead,
-    setBudget: async ({ threadId, budget }) => {
-      if (budget === "default") await bb.storage.kv.delete(budgetKey(threadId));
-      else await bb.storage.kv.set(budgetKey(threadId), { budget });
-      remember(budgets, threadId, budget === "default" ? undefined : budget);
-      readsChanged([threadId]);
-      bb.realtime.publish("usage", { threadId });
-      const report = (await resolve(threadId))?.report ?? null;
-      return { budget: await budgetOf(threadId, report), policy: await policyOf(threadId) };
+    setBudget: async ({ threadId, budget, includeChildren }) => {
+      const shared = typeof budget === "number" && (includeChildren ?? (await ownBudget(threadId)).includeChildren);
+      let baseline: UsageReport | null = null;
+      if (shared) {
+        const children = (await descendantsOf([threadId], true)).get(threadId) ?? [];
+        const ids = [threadId, ...children];
+        baseline = budgetReport(await resolveMany(ids, undefined, "list", true), ids);
+      }
+      return withBudgetOrder(async () => {
+        if (typeof budget === "number" && includeChildren === undefined && shared !== (await ownBudget(threadId)).includeChildren) {
+          throw new Error(STALE_BUDGET);
+        }
+        await writeBudget(threadId, budget, baseline);
+        const report = (await load(threadId))?.report ?? null;
+        return { budget: await budgetOf(threadId, report), policy: await policyOf(threadId) };
+      });
     },
     costs: costsRead,
     overBudget: overBudgetRead,
@@ -704,14 +888,189 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     spend: spendRead,
   });
 
-  // The Burn pi extension reports each change here (extensions/pi/bb-report.ts) and applies the policy in the reply.
+  async function liveThread(threadId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const thread = await bb.sdk.threads.get({ threadId, signal });
+    if (thread.id !== threadId || thread.deletedAt !== null) throw new Error(TARGET_UNAVAILABLE);
+    return thread;
+  }
+
+  async function liveFamilies(ids: readonly string[], signal: AbortSignal, previous?: Map<string, string[]>) {
+    if (!ids.length) return new Map<string, string[]>();
+    const listed = await listedDescendants(ids, signal);
+    if (ids.some(id => !listed.has(id))) throw new Error(TARGET_UNAVAILABLE);
+    if (!previous) {
+      const rows = await directory.allLive(signal);
+      for (const [id, children] of listed) listed.set(id, withOwnedThreads(id, children, rows));
+      return listed;
+    }
+    // The SDK gives current parentage. Refresh only the candidates reached by lifecycle ownership.
+    const candidates = new Set<string>();
+    for (const [id, children] of listed) {
+      const ordinary = new Set(children);
+      for (const child of previous.get(id)!) if (!ordinary.has(child)) candidates.add(child);
+    }
+    const rows: Awaited<ReturnType<typeof liveThread>>[] = [];
+    await eachLimit([...candidates], 32, async id => { rows.push(await liveThread(id, signal)); });
+    for (const [id, children] of listed) listed.set(id, withOwnedThreads(id, children, rows));
+    return listed;
+  }
+
+  async function authorizeTarget(caller: string, target: string, family: Map<string, string[]>, signal: AbortSignal) {
+    if (caller !== target && !family.get(caller)?.includes(target)) throw new Error(TARGET_UNAVAILABLE);
+    await Promise.all((caller === target ? [caller] : [caller, target]).map(id => liveThread(id, signal)));
+  }
+
+  function knownSpend(value: Resolved | undefined) {
+    return {
+      knownUsd: value?.report.cost.total ?? null,
+      coverage: value === undefined ? "missing" : !value.recorded || value.report.coverage === "partial" ? "partial" : "available",
+      estimated: value?.report.estimated ?? false,
+      possiblyUnpriced: value?.report.possiblyUnpriced ?? null,
+    };
+  }
+
+  bb.agents.registerTool({
+    name: "burn_budget_status",
+    description: "Read Burn's lifetime budget and known USD spend for your thread or a descendant. Lists up to 50 child threads. Spend is best effort, not a billing guarantee.",
+    parameters: budgetTargetSchema,
+    async execute({ threadId: target }, { threadId: caller, signal }) {
+      const threadId = target ?? caller;
+      try {
+        const roots = [...new Set([caller, threadId])];
+        const family = await liveFamilies(roots, signal);
+        await authorizeTarget(caller, threadId, family, signal);
+        const children = family.get(threadId)!;
+        const ids = [threadId, ...children];
+        const resolved = await resolveMany(ids);
+        const report = resolved.get(threadId)?.report ?? null;
+        const [budget, policy] = await Promise.all([budgetOf(threadId, report), policyOf(threadId)]);
+        const latest = await liveFamilies(roots, signal, family);
+        await authorizeTarget(caller, threadId, latest, signal);
+        const current = new Set(latest.get(threadId)!);
+        if (children.some(id => !current.has(id))) return toolError(TARGET_UNAVAILABLE);
+        signal.throwIfAborted();
+        const own = knownSpend(resolved.get(threadId));
+        const all = ids.map(id => knownSpend(resolved.get(id)));
+        const familyCost = resolved.size ? budgetReport(resolved, ids).cost.total : null;
+        const cost = budget?.includeChildren ? familyCost : own.knownUsd;
+        return JSON.stringify({
+          threadId, own,
+          family: {
+            knownUsd: familyCost,
+            coverage: !resolved.size ? "missing" : all.every(row => row.coverage === "available") ? "available" : "partial",
+            estimated: all.some(row => row.estimated),
+            possiblyUnpriced: all.some(row => row.possiblyUnpriced === true) ? true : all.every(row => row.possiblyUnpriced === false) ? false : null,
+            childCount: children.length,
+            reportedChildCount: children.filter(id => resolved.has(id)).length,
+            children: children.map(id => ({ threadId: id, ...knownSpend(resolved.get(id)) }))
+              .sort((a, b) => (b.knownUsd ?? -1) - (a.knownUsd ?? -1)).slice(0, CHILD_DETAIL_LIMIT),
+          },
+          budget: budget && { amount: budget.amount, source: budget.source, scope: budgetScope(budget),
+            remainingUsd: cost === null ? null : Math.max(0, budget.amount - cost),
+            state: cost === null ? "unknown" : budgetState(cost, budget.amount) },
+          stopAtBudget: policy.stopAtBudget,
+        });
+      } catch {
+        return toolError(TARGET_UNAVAILABLE);
+      }
+    },
+  });
+
+  async function capSnapshot(threadId: string) {
+    const [own, stored, values] = await Promise.all([ownBudget(threadId), load(threadId), settings.get()]);
+    return { own, applied: effectiveBudget(own.budget, values.threadBudget, stored?.report.budget ?? null, own.includeChildren), discounts: discountsOf(values) };
+  }
+
+  function fitsFamily(resolved: Map<string, Resolved>, ids: string[], targetIds: string[], parentAmount: number, newAmount: number, discounts: ReturnType<typeof discountsOf>): boolean {
+    if (source.reading(ids) > 0 || ids.some(id => {
+      const value = resolved.get(id);
+      return !value?.recorded || value.report.coverage === "partial" || value.report.estimated || value.report.possiblyUnpriced !== false;
+    })) return false;
+    const priced = new Map(ids.map(id => {
+      const value = resolved.get(id)!;
+      return [id, { ...value, report: applyDiscounts(value.report, discounts) }];
+    }));
+    if (targetIds.some(id => !priced.has(id))) return false;
+    const headroom = Math.max(0, newAmount - budgetReport(priced, targetIds).cost.total);
+    return headroom <= parentAmount - budgetReport(priced, ids).cost.total;
+  }
+
+  bb.agents.registerTool({
+    name: "burn_set_budget",
+    description: "Set the absolute lifetime USD cap for your thread or a descendant, keeping its scope. For increases, ask the human to use the Burn budget editor unless this is a descendant whose new headroom fits your own shared family budget.",
+    parameters: budgetTargetSchema.extend({ amountUsd: budgetAmountSchema.describe("New lifetime cap in USD, not a delta.") }),
+    async execute({ threadId: target, amountUsd }, { threadId: caller, signal }) {
+      const threadId = target ?? caller;
+      let quote: DelegationQuote | undefined;
+      try {
+        const generation = familyGeneration;
+        const overrides = priceOverrides;
+        const before = await capSnapshot(threadId);
+        const shared = before.own.includeChildren;
+        const oldAmountUsd = before.applied?.amount;
+        const increase = oldAmountUsd !== undefined && amountUsd > oldAmountUsd;
+        const parent = increase && caller !== threadId ? await ownBudget(caller) : null;
+        const parentAmount = parent?.includeChildren && typeof parent.budget === "number" ? parent.budget : null;
+        const willReadShared = shared && (!increase || parentAmount !== null);
+        const roots = [...new Set([...(caller !== threadId ? [caller] : []), ...(willReadShared ? [threadId] : [])])];
+        const family = await liveFamilies(roots, signal);
+        await authorizeTarget(caller, threadId, family, signal);
+
+        const refuseIncrease = () => toolError(`Cannot raise ${threadId} from USD ${oldAmountUsd} to USD ${amountUsd} with this tool. Ask the human to change the amount in Burn's budget editor.`);
+        if (increase && parentAmount === null) return refuseIncrease();
+
+        const parentIds = parentAmount === null ? [] : [caller, ...family.get(caller)!];
+        if (parentAmount !== null) {
+          quote = { ids: new Set(parentIds), stale: false };
+          delegationQuotes.add(quote);
+        }
+        const targetIds = [threadId, ...(family.get(threadId) ?? [])];
+        const readIds = parentAmount !== null ? parentIds : shared ? targetIds : [];
+        const resolved = readIds.length ? await resolveMany(readIds, undefined, "list", shared) : new Map<string, Resolved>();
+        const baseline = shared ? budgetReport(resolved, targetIds) : null;
+        const fits = parentAmount !== null && fitsFamily(resolved, parentIds, targetIds, parentAmount, amountUsd, before.discounts);
+
+        return await withBudgetOrder(async () => {
+          const latest = await liveFamilies(roots, signal, family);
+          await authorizeTarget(caller, threadId, latest, signal);
+          const [current, currentParent] = await Promise.all([capSnapshot(threadId), parent ? ownBudget(caller) : null]);
+          const sameFamily = (id: string) => {
+            const currentIds = new Set(latest.get(id)!);
+            const previousIds = family.get(id)!;
+            return currentIds.size === previousIds.length && previousIds.every(child => currentIds.has(child));
+          };
+          if (
+            current.applied?.amount !== oldAmountUsd || current.own.includeChildren !== shared ||
+            (shared && !sameFamily(threadId)) ||
+            (roots.length > 0 && generation !== familyGeneration) ||
+            (parent && (currentParent?.budget !== parent.budget || currentParent?.includeChildren !== parent.includeChildren ||
+              !sameFamily(caller) || overrides !== priceOverrides || !sameDiscounts(current.discounts, before.discounts) || quote?.stale))
+          ) return toolError(STALE_BUDGET);
+          signal.throwIfAborted();
+          if (increase && (!fits || source.reading(parentIds) > 0)) return refuseIncrease();
+
+          await writeBudget(threadId, amountUsd, baseline);
+          return JSON.stringify({ threadId, budget: { amount: amountUsd, source: "thread", scope: budgetScope(before.applied) } });
+        });
+      } catch {
+        return toolError(TARGET_UNAVAILABLE);
+      } finally {
+        if (quote) delegationQuotes.delete(quote);
+      }
+    },
+  });
+
+  // Keep accepting reports and session-file hints from older Burn pi extensions.
   bb.http.route("POST", "/usage", async (c) => {
     // Reject traffic that carries no token before parsing up to 240 KB of body.
     const token = c.req.header("x-burn-token") ?? "";
     if (token === "") {
       if (!missingTokenWarned) {
         missingTokenWarned = true;
-        bb.log.warn("a pi session reported without a usage token; restart it to pick up BURN_BB_TOKEN. Its cost still comes from the session log.");
+        bb.log.warn(
+          "a pi session reported without a usage token, so Burn ignored its report. Its Burn pi extension is older than 0.9.0, or the session started before Burn was installed: update the extension with `pi update git:github.com/kalindudc/burn` and restart the session. Its cost still comes from the session log.",
+        );
       }
       return c.json({ ok: false, error: "invalid usage token" } satisfies UsageReply, 401);
     }
@@ -725,15 +1084,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     }
     const envelope = usageEnvelopeSchema.safeParse(body);
     if (!envelope.success) return c.json({ ok: false, error: "invalid usage report" } satisfies UsageReply, 400);
-    const { threadId, sentAt, report } = envelope.data;
+    const { threadId, sentAt, report, sessionFile } = envelope.data;
     // The token names the thread it was minted for, so one thread's pi cannot overwrite another thread's figures or read its budget.
     if (!sameToken(token, usageToken(usageSecret, threadId))) {
       return c.json({ ok: false, error: "invalid usage token" } satisfies UsageReply, 401);
     }
-    const policy = await policyOf(threadId);
+    const policy = { ...(await policyOf(threadId)), stopAtBudget: false, notifyExpensiveTurn: false };
     const held = await load(threadId);
     if (held && sentAt < held.sentAt) return c.json({ ok: true, policy } satisfies UsageReply);
-    const stored: Stored = { report, sentAt, at: Date.now() };
+    const stored: Stored = { report, sentAt, at: Date.now(), ...(sessionFile ? { sessionFile } : {}) };
+    // A log the host may not have found yet, or one in a folder it does not watch: read the thread from its machine again.
+    if (sessionFile && (sessionFile !== held?.sessionFile || source.unwatched(threadId))) source.invalidate(threadId);
     remember(reports, threadId, stored);
     try {
       await bb.storage.kv.set(reportKey(threadId), stored);
@@ -743,9 +1104,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     readsChanged([threadId]);
     bb.realtime.publish("usage", { threadId });
     // After the reply, so a slow look at the thread never delays pi.
-    observe([threadId], { threadId, stored }).catch((err: unknown) => {
-      if (!disposed) bb.log.warn(`publishing the alerts of ${threadId} failed: ${message(err)}`);
-    });
+    changed([threadId], { threadId, stored });
     return c.json({ ok: true, policy } satisfies UsageReply);
   });
 
@@ -754,7 +1113,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     {
       name: "BURN_BB_URL",
       value: { serverPath: `/api/v1/plugins/${bb.pluginId}/http/usage` },
-      reason: "Where the Burn pi extension reports this thread's cost to the Burn plugin",
+      reason: "Where legacy Burn pi extensions can still report thread usage",
     },
     {
       name: "BURN_BB_TOKEN",
@@ -764,26 +1123,42 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   ] : []);
 
   // A thread moving in or out of the archive moves in or out of the sidebar's flags.
-  for (const name of ["thread.archived", "thread.unarchived"] as const) {
-    bb.events.on(name, () => {
+  // Archiving moves no figure (a family counts archived children too), so only this thread and its parents are looked at again.
+  // A thread that changed parents leaves a family the event does not name, so every row is worked out again then.
+  for (const name of ["thread.created", "thread.archived", "thread.unarchived", "experimental_thread.parentChanged"] as const) {
+    bb.events.on(name, ({ thread }) => {
+      familyGeneration++;
       directory.refresh();
-      readsChanged();
+      if (name === "experimental_thread.parentChanged") {
+        readsChanged();
+        return;
+      }
+      const about = [thread.id, thread.parentThreadId, thread.lifecycleOwnerThreadId].filter((id): id is string => typeof id === "string" && id.length > 0);
+      readsChanged(about);
     });
   }
 
   bb.events.on("thread.deleted", async ({ thread }) => {
+    familyGeneration++;
     directory.refresh();
     reports.delete(thread.id);
-    budgets.delete(thread.id);
     titles.delete(thread.id);
     observed.delete(thread.id);
     stops.delete(thread.id);
     try {
-      await Promise.all([source.forget(thread.id), ...[reportKey, budgetKey, logKey, stoppedKey].map((key) => bb.storage.kv.delete(key(thread.id)))]);
+      await Promise.all([
+        withBudgetOrder(async () => {
+          budgets.delete(thread.id);
+          observedFamilies.delete(thread.id);
+          await bb.storage.kv.delete(budgetKey(thread.id));
+        }),
+        source.forget(thread.id), ...[reportKey, logKey, stoppedKey].map((key) => bb.storage.kv.delete(key(thread.id))),
+      ]);
     } catch (err) {
       bb.log.warn(`forgetting the usage report of ${thread.id} failed: ${message(err)}`);
     }
-    readsChanged([thread.id]);
+    // A deleted child leaves its parents' family totals, and the event does not say who they were.
+    readsChanged();
   });
 
   // Read the details of the threads the Burn page is most likely to ask about, so its first open

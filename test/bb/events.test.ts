@@ -12,7 +12,7 @@ afterEach(async () => {
   for (const dispose of disposers.splice(0)) await dispose();
 });
 
-function setup(overrides?: () => PriceOverrides) {
+function setup(overrides?: () => PriceOverrides, quietMs = 0) {
   const rows: EventRow[] = [];
   let failing = false;
   let gate: Promise<void> | null = null;
@@ -33,7 +33,7 @@ function setup(overrides?: () => PriceOverrides) {
   });
   disposers.push(() => harness.lifecycle.dispose());
   const changed: string[][] = [];
-  const reader = () => createEventReader(bb, { onChange: (ids) => void changed.push(ids), now: () => now, ...(overrides ? { overrides } : {}) });
+  const reader = () => createEventReader(bb, { onChange: (ids) => void changed.push(ids), now: () => now, quietMs, ...(overrides ? { overrides } : {}) });
   const lists = () => harness.inspection.sdk.callsTo("threads.events.list").map(([args]) => args as Record<string, unknown>);
   const notice = (threadId: string, providerId: string) =>
     harness.behavior.emitThreadEvent("experimental_thread.events", { thread: makeThreadResponse({ id: threadId, providerId }), sequence: rows.length });
@@ -141,6 +141,32 @@ describe("createEventReader", () => {
     expect(s.lists()).toHaveLength(2);
   });
 
+  it("folds a working thread's notices into one read per quiet window", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = setup(undefined, 3_000);
+      const reader = s.reader();
+      s.rows.push(requestEvent(T, "go", "gpt-5.5"), usageEvent(T, CODEX_1));
+      await s.notice(T, "codex");
+      expect(s.lists()).toHaveLength(1);
+      expect(s.changed).toEqual([[T]]);
+      s.rows.push(usageEvent(T, CODEX_1_2, CODEX_2));
+      await s.notice(T, "codex");
+      await s.notice(T, "codex");
+      await s.notice(T, "codex");
+      expect(s.lists()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(s.lists()).toHaveLength(2);
+      expect(s.changed).toEqual([[T], [T]]);
+      // A quiet window with no notice in it reads nothing more.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(s.lists()).toHaveLength(2);
+      reader.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the last report when a read fails, and logs the failure", async () => {
     const s = setup();
     const reader = s.reader();
@@ -170,5 +196,20 @@ describe("createEventReader", () => {
     s.rows.length = 0;
     expect(await reader.reportOf(T, "codex")).toBeNull();
     expect(s.lists().at(-1)?.afterSeq).toBeUndefined();
+  });
+
+  it("coalesces overlapping concurrent reportOf calls for the same thread into one events.list", async () => {
+    const s = setup();
+    s.rows.push(requestEvent(T, "go", "gpt-5.5"), usageEvent(T, CODEX_1));
+    const reader = s.reader();
+    const release = s.hold();
+    const first = reader.reportOf(T, "codex");
+    const second = reader.reportOf(T, "codex");
+    await vi.waitFor(() => expect(s.lists()).toHaveLength(1));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a?.report.cost.total).toBeCloseTo(0.053, 9);
+    expect(b?.report.cost.total).toBeCloseTo(0.053, 9);
+    expect(s.lists()).toHaveLength(1);
   });
 });

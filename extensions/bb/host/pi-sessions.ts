@@ -1,11 +1,13 @@
-import { open, stat } from "node:fs/promises";
+import { lstat, open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { buildReport, type EntryLike, forkedAt, slimEntry, type UsageReport } from "../../../src/report.js";
 
 const NEWLINE = 0x0a;
 const CHUNK_BYTES = 1024 * 1024;
 const FILES_MAX = 1000;
+/** Expire discovery on the next read after a minute, without scanning on every warm read. */
+const OMP_DISCOVERY_TTL_MS = 60_000;
 /** Entries kept per log; a longer session is read from its newest entries, as opencode's reader caps its messages. */
 const ENTRIES_FILE_MAX = 50_000;
 /** Entries kept across every log, so a host with many long sessions stays bounded; an evicted log is read again when asked for. */
@@ -14,19 +16,61 @@ const ENTRIES_TOTAL_MAX = 200_000;
 const CARRY_MAX_BYTES = 4 * 1024 * 1024;
 const EXTENSION = ".jsonl";
 
-/**
- * Where bb's pi bridge keeps each pi session on this machine (provider-pi's
- * resolvePiBridgeSessionDir). The bridge also honours BB_PI_BRIDGE_SESSION_DIR,
- * but host workers never see the daemon's BB_* variables.
- */
-export function sessionDir(home = homedir()): string {
+/** Where older bb kept every pi session. Newer bb copies a log from here into its bridge folder when the thread next runs. */
+export function legacySessionDir(home = homedir()): string {
   return join(home, ".bb", "pi-bridge-sessions");
 }
+
+/** bb's data folder: bb gives a host worker `<bb data>/plugins/<plugin id>/host-data`. */
+function bbDataDir(hostDataDir: string | undefined, home: string): string {
+  if (hostDataDir !== undefined && basename(hostDataDir) === "host-data" && basename(dirname(dirname(hostDataDir))) === "plugins") {
+    return dirname(dirname(dirname(hostDataDir)));
+  }
+  return join(home, ".bb");
+}
+
+/**
+ * Every folder that can hold a pi session log on this machine: BB_PI_BRIDGE_SESSION_DIR when this
+ * worker sees it, provider-pi's `<bb data>/plugins/provider-pi/bridge-data/sessions`, then the folder
+ * older bb used. The defaults stay in the list because bb can give the variable to plugins without
+ * giving it to the bridge, which then still writes to its default folder.
+ */
+export function piSessionDirs(opts: { hostDataDir?: string; env?: Readonly<Record<string, string | undefined>>; home?: string } = {}): string[] {
+  const home = opts.home ?? homedir();
+  const override = (opts.env ?? process.env).BB_PI_BRIDGE_SESSION_DIR?.trim();
+  const bridge = join(bbDataDir(opts.hostDataDir, home), "plugins", "provider-pi", "bridge-data", "sessions");
+  return [...new Set([...(override ? [resolve(override)] : []), bridge, legacySessionDir(home)])];
+}
+
+/** A file or folder the worker may not read, as opposed to one that is not there. */
+export const isAccessDenied = (err: unknown): boolean => {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "EACCES" || code === "EPERM";
+};
+
+/** OMP's native session tree, grouped by working directory. */
+export function ompSessionDir(home = homedir()): string {
+  return join(home, ".omp", "agent", "sessions");
+}
+
+const OMP_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /** The file name stem bb's pi bridge uses for a session id (provider-pi's sanitizeSessionKey). */
 export const sessionStem = (id: string): string => id.replace(/[^A-Za-z0-9._-]/g, "_");
 
 export const sessionFile = (dir: string, id: string): string => join(dir, `${sessionStem(id)}${EXTENSION}`);
+
+/**
+ * The folder of the session log a thread's pi reported, when the file is named for one of the
+ * thread's own sessions; else null. Only the thread's own session file names are read there, each
+ * only when it is a regular file, so a report cannot point Burn at another thread's log, at a link
+ * or at a file that is not a session log.
+ */
+export function hintedDir(file: string | undefined, sessionIds: readonly string[]): string | null {
+  if (file === undefined || !isAbsolute(file)) return null;
+  const name = basename(file);
+  return sessionIds.some((id) => `${sessionStem(id)}${EXTENSION}` === name) ? dirname(resolve(file)) : null;
+}
 
 /** What has been read of one log: `offset` bytes, of which `carry` is a line pi has not finished writing. */
 interface FileState {
@@ -35,17 +79,22 @@ interface FileState {
   carry: Buffer;
   firstLine: string | null;
   header: unknown;
+  /** Complete parsed entries before trimming, so capped snapshots still compare by history length. */
+  parsedEntries: number;
   entries: EntryLike[];
 }
 
 export interface PiSessions {
-  /** The report of a thread's sessions on this machine; null when none has a file. */
-  reportOf(sessionIds: readonly string[], timeZone: string): Promise<{ report: UsageReport; at: number } | null>;
+  /**
+   * The report of a thread's sessions on this machine; null when none has a file. `hintedDir` is one
+   * more folder for the thread's sessions, where only regular files count (pi layout only).
+   */
+  reportOf(sessionIds: readonly string[], timeZone: string, hintedDir?: string): Promise<{ report: UsageReport; at: number } | null>;
   /** The session a changed path belongs to, or null when it is not a session log. */
   sessionIdOf(path: string): string | null;
 }
 
-const fresh = (): FileState => ({ offset: 0, mtimeMs: 0, carry: Buffer.alloc(0), firstLine: null, header: null, entries: [] });
+const fresh = (): FileState => ({ offset: 0, mtimeMs: 0, carry: Buffer.alloc(0), firstLine: null, header: null, parsedEntries: 0, entries: [] });
 
 function consumeLine(state: FileState, line: string): void {
   if (line.trim() === "") return;
@@ -57,12 +106,15 @@ function consumeLine(state: FileState, line: string): void {
   } catch {
     return;
   }
-  if (first && (value as { type?: unknown } | null)?.type === "session") {
+  if (state.header === null && (value as { type?: unknown } | null)?.type === "session") {
     state.header = value;
     return;
   }
   const entry = slimEntry(value);
-  if (entry) state.entries.push(entry);
+  if (entry) {
+    state.entries.push(entry);
+    state.parsedEntries++;
+  }
 }
 
 /** Drops the oldest entries past the per-file cap; the newest matter most for a live chip. */
@@ -124,7 +176,9 @@ const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code
  * entries, and later reads parse only the bytes pi appended. A file that shrank
  * or whose first line changed (pi rewrote it) is read again from the start.
  */
-export function createPiSessions(opts: { dir: string; limits?: Partial<Limits> }): PiSessions {
+export function createPiSessions(
+  opts: { limits?: Partial<Limits> } & ({ layout?: "pi"; dirs: readonly string[] } | { layout: "omp"; dir: string }),
+): PiSessions {
   const limits: Limits = {
     entriesFileMax: opts.limits?.entriesFileMax ?? ENTRIES_FILE_MAX,
     entriesTotalMax: opts.limits?.entriesTotalMax ?? ENTRIES_TOTAL_MAX,
@@ -132,6 +186,21 @@ export function createPiSessions(opts: { dir: string; limits?: Partial<Limits> }
   };
   const files = new Map<string, FileState>();
   const busy = new Map<string, Promise<FileState | null>>();
+  // Keep every known copy of an OMP identity, but do not rescan unrelated history on warm reads.
+  const ompPaths = new Map<string, { paths: string[]; at: number }>();
+  const warned = new Set<string>();
+
+  function unavailable(path: string, err: unknown): boolean {
+    if (isMissing(err)) return true;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EACCES" && code !== "EPERM") return false;
+    if (!warned.has(path)) {
+      if (warned.size >= FILES_MAX) warned.clear();
+      warned.add(path);
+      console.warn(`[burn] cannot read ${opts.layout === "omp" ? "OMP" : "pi"} session path ${path}: ${code}; its sessions may be unavailable`);
+    }
+    return true;
+  }
 
   /** Entries held across every file; recomputed at a keep, which runs once per file read. */
   function heldEntries(): number {
@@ -192,14 +261,165 @@ export function createPiSessions(opts: { dir: string; limits?: Partial<Limits> }
     return run;
   }
 
-  return {
-    async reportOf(sessionIds, timeZone) {
-      const found: FileState[] = [];
-      for (const id of new Set(sessionIds)) {
-        const state = await refresh(sessionFile(opts.dir, id));
-        if (state) found.push(state);
+  /**
+   * A pi session's copies, the one bb most likely still writes to first. Newer bb copies an older log
+   * into its bridge folder and appends only there, and an older bb, after a downgrade, appends only to
+   * the old one. So the copy written last comes first, then the larger, then the folder listed first.
+   * A copy that cannot be read gives way to the next one.
+   */
+  async function copiesOf(dirs: readonly string[], id: string, denied: Map<string, unknown>, hinted?: string): Promise<string[]> {
+    const found: { path: string; mtimeMs: number; size: number; order: number }[] = [];
+    const candidates = [...new Set([...(hinted === undefined ? [] : [sessionFile(hinted, id)]), ...dirs.map((dir) => sessionFile(dir, id))])];
+    for (const [order, path] of candidates.entries()) {
+      try {
+        // A folder a report named counts only its regular files, never a link to some other log.
+        const isHinted = hinted !== undefined && order === 0;
+        const info = isHinted ? await lstat(path) : await stat(path);
+        if (isHinted && !info.isFile()) {
+          files.delete(path);
+          continue;
+        }
+        found.push({ path, mtimeMs: info.mtimeMs, size: info.size, order });
+      } catch (err) {
+        files.delete(path);
+        if (!unavailable(path, err)) throw err;
+        if (!isMissing(err) && !denied.has(id)) denied.set(id, err);
       }
-      if (found.length === 0) return null;
+    }
+    return found.sort((a, b) => b.mtimeMs - a.mtimeMs || b.size - a.size || a.order - b.order).map((c) => c.path);
+  }
+
+  async function discover(root: string, ids: ReadonlySet<string>): Promise<{ found: Map<string, string[]>; incomplete: boolean }> {
+    const discovered = new Map<string, string[]>();
+    const at = Date.now();
+    let incomplete = false;
+    try {
+      const projects = await readdir(root, { withFileTypes: true });
+      for (const project of projects) {
+        if (!project.isDirectory()) continue;
+        const dir = join(root, project.name);
+        let entries;
+        try {
+          entries = await readdir(dir, { withFileTypes: true });
+        } catch (err) {
+          if (unavailable(dir, err)) {
+            incomplete = true;
+            continue;
+          }
+          throw err;
+        }
+        for (const file of entries) {
+          if (!file.isFile() || !file.name.endsWith(EXTENSION)) continue;
+          const id = file.name.slice(file.name.lastIndexOf("_") + 1, -EXTENSION.length);
+          if (!ids.has(id)) continue;
+          const paths = discovered.get(id) ?? [];
+          paths.push(join(dir, file.name));
+          discovered.set(id, paths);
+        }
+      }
+    } catch (err) {
+      if (!unavailable(root, err)) throw err;
+      incomplete = true;
+    }
+    // Never cache a partially enumerated tree: later reads must retry the inaccessible buckets.
+    for (const id of ids) {
+      const paths = discovered.get(id);
+      if (paths && !incomplete) ompPaths.set(id, { paths, at });
+      else ompPaths.delete(id);
+    }
+    while (ompPaths.size > FILES_MAX) {
+      const oldest = ompPaths.keys().next().value;
+      if (oldest === undefined) break;
+      ompPaths.delete(oldest);
+    }
+    return { found: discovered, incomplete };
+  }
+
+  async function pathsOf(
+    ids: ReadonlySet<string>,
+    denied: Map<string, unknown>,
+    hinted?: string,
+  ): Promise<{ paths: { path: string; id: string }[]; incomplete: boolean }> {
+    if (opts.layout !== "omp") {
+      const paths = [];
+      for (const id of ids) {
+        for (const path of await copiesOf(opts.dirs, id, denied, hinted)) paths.push({ path, id });
+      }
+      return { paths, incomplete: false };
+    }
+    const now = Date.now();
+    const missing = new Set([...ids].filter((id) => {
+      const cached = ompPaths.get(id);
+      return !cached || now < cached.at || now - cached.at >= OMP_DISCOVERY_TTL_MS;
+    }));
+    const scan = missing.size > 0 ? await discover(opts.dir, missing) : null;
+    const paths = [...ids].flatMap((id) => {
+      const cached = ompPaths.get(id);
+      const known = scan?.found.get(id) ?? cached?.paths;
+      if (!known) return [];
+      if (cached) {
+        ompPaths.delete(id);
+        ompPaths.set(id, cached);
+      }
+      return known.map((path) => ({ path, id }));
+    });
+    return { paths, incomplete: scan?.incomplete ?? false };
+  }
+
+  return {
+    async reportOf(sessionIds, timeZone, hinted) {
+      const foundById = new Map<string, FileState>();
+      const ids = new Set(sessionIds.filter((id) => opts.layout !== "omp" || OMP_ID.test(id)));
+      const missing = new Set<string>();
+      const denied = new Map<string, unknown>();
+      let unreadable = false;
+      async function collect(paths: { path: string; id: string }[]): Promise<void> {
+        for (const { path, id } of paths) {
+          // pi: the first copy that reads is the session; the others are not read or kept.
+          if (opts.layout !== "omp" && foundById.has(id)) {
+            files.delete(path);
+            continue;
+          }
+          let state: FileState | null;
+          try {
+            state = await refresh(path);
+          } catch (err) {
+            if (unavailable(path, err)) {
+              unreadable = true;
+              if (!isMissing(err) && !denied.has(id)) denied.set(id, err);
+              continue;
+            }
+            throw err;
+          }
+          if (!state || (opts.layout === "omp" && (state.header as { id?: unknown } | null)?.id !== id)) {
+            missing.add(id);
+            continue;
+          }
+          const previous = foundById.get(id);
+          // Inspect every known copy; a newer filesystem timestamp can still carry stale content.
+          if (!previous || state.parsedEntries > previous.parsedEntries ||
+            (state.parsedEntries === previous.parsedEntries && state.mtimeMs > previous.mtimeMs)) {
+            foundById.set(id, state);
+          }
+        }
+      }
+      const initial = await pathsOf(ids, denied, hinted);
+      unreadable ||= initial.incomplete;
+      await collect(initial.paths);
+      if (opts.layout === "omp" && missing.size > 0) {
+        // A session can move between project buckets. Rediscover only identities whose path disappeared.
+        for (const id of missing) ompPaths.delete(id);
+        const retried = await pathsOf(missing, denied);
+        unreadable ||= retried.incomplete;
+        await collect(retried.paths);
+      }
+      const found = [...foundById.values()];
+      if (found.length === 0) {
+        // A pi folder this worker may not read could hold the session, so say so rather than report none.
+        const blocked = opts.layout === "omp" ? undefined : [...denied.values()][0];
+        if (blocked !== undefined) throw blocked;
+        return null;
+      }
       const began = (s: FileState): number => {
         const at = Date.parse((s.header as { timestamp?: string } | null)?.timestamp ?? "");
         return Number.isFinite(at) ? at : 0;
@@ -210,7 +430,15 @@ export function createPiSessions(opts: { dir: string; limits?: Partial<Limits> }
           const cut = forkedAt(s.header);
           return cut === null ? s.entries : s.entries.filter((e) => !(Date.parse(e.timestamp) < cut));
         });
-      return { report: buildReport(entries, null, { timeZone }), at: Math.max(...found.map((s) => s.mtimeMs)) };
+      const report = buildReport(entries, null, { timeZone });
+      if (opts.layout === "omp" && (unreadable || foundById.size < ids.size)) {
+        report.coverage = "partial";
+        report.coverageNote = "Partial OMP session history: some recorded sessions are unavailable.";
+      } else if (opts.layout !== "omp" && [...denied.keys()].some((id) => !foundById.has(id))) {
+        report.coverage = "partial";
+        report.coverageNote = "Partial pi session history: Burn may not read some of this thread's session logs.";
+      }
+      return { report, at: Math.max(...found.map((s) => s.mtimeMs)) };
     },
     sessionIdOf(path) {
       const name = basename(path);

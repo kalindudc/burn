@@ -115,6 +115,65 @@ interface Facts {
 
 const logSchema = z.object({ report: usageReportSchema, at: z.number() });
 
+type HostHarness = "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi" | "dsh" | "zcode" | "mirror" | "minimax" | "hermes";
+
+const READER_TO_HARNESS: Readonly<Record<string, HostHarness>> = {
+  "claude-log": "claude",
+  "antigravity-log": "antigravity",
+  "kimi-log": "kimi",
+  "dsh-log": "dsh",
+  "zcode-db": "zcode",
+  "mirror-db": "mirror",
+  "minimax-db": "minimax",
+  "hermes-db": "hermes",
+  "omp-log": "omp",
+  "opencode-db": "opencode",
+  "pi-log": "pi",
+};
+
+const HARNESS_SOURCE_DESC: Readonly<Record<HostHarness, string>> = {
+  claude: "Claude transcripts",
+  antigravity: "Antigravity transcripts",
+  kimi: "Kimi Code logs",
+  dsh: "DSH logs",
+  zcode: "ZCode database",
+  mirror: "Mirror database",
+  minimax: "MiniMax Code history",
+  hermes: "Hermes database",
+  omp: "OMP session logs",
+  pi: "pi session logs",
+  opencode: "opencode's database",
+};
+
+const HARNESS_DISPLAY_NAME: Readonly<Record<HostHarness, string>> = {
+  claude: "Claude",
+  antigravity: "Antigravity",
+  kimi: "Kimi Code",
+  dsh: "DSH",
+  zcode: "ZCode",
+  mirror: "Mirror",
+  minimax: "MiniMax Code",
+  hermes: "Hermes",
+  omp: "OMP",
+  pi: "pi",
+  opencode: "OpenCode",
+};
+
+const PRICED_HARNESSES = new Set<HostHarness>(["claude", "antigravity", "kimi", "dsh", "zcode", "mirror", "minimax", "hermes"]);
+const SINCE_HARNESSES = new Set<HostHarness>(["claude", "antigravity", "kimi", "dsh", "zcode", "mirror", "minimax", "hermes"]);
+const EVENT_REFRESH_READERS = new Set(["opencode-db", "claude-log", "omp-log", "antigravity-log", "kimi-log", "dsh-log", "zcode-db", "mirror-db", "minimax-db", "hermes-db"]);
+const EVENT_FALLBACK_NOTES: Readonly<Record<string, string>> = {
+  "acp-omp": "Limited coverage: OMP session logs are unavailable. Only BB's recorded usage is shown; model calls, tokens and timing may be missing.",
+  opencode2: "Limited coverage: OpenCode's database is unavailable. Only BB's recorded usage is shown; model calls, cost and child sessions may be missing.",
+  "acp-kimi-code": "Limited coverage: Kimi Code session logs are unavailable. Only BB's recorded usage is shown; native agent calls, tokens and cost may be missing.",
+  "acp-dsh": "Limited coverage: DSH session logs are unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-zcode": "Limited coverage: ZCode database is unavailable. Only BB's recorded usage is shown; native agent calls, tokens and cost may be missing.",
+  "acp-mirror": "Limited coverage: Mirror database is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-minimax-code": "Limited coverage: MiniMax Code history is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "acp-hermes-agent": "Limited coverage: Hermes database is unavailable. Only BB's recorded usage is shown; some calls, tokens and cost may be missing.",
+  "claude-code": "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
+};
+
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function remember<V>(map: Map<string, V>, key: string, value: V, max = CACHE_MAX): void {
@@ -598,13 +657,13 @@ export function createReportSource(
 
   async function ask(
     hostId: string,
-    harness: "pi" | "omp" | "opencode" | "claude" | "antigravity",
+    harness: HostHarness,
     threadIds: string[],
     answers: Map<string, LogReport | null>,
   ): Promise<void> {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    // Only the Claude and Antigravity readers price tokens from this table; pi and opencode record their own cost.
-    const prices = harness === "claude" || harness === "antigravity" ? (opts.overrides?.() ?? {}) : {};
+    // Host readers that price tokens themselves take Burn's overrides; pi and opencode record their own cost.
+    const prices = PRICED_HARNESSES.has(harness) ? (opts.overrides?.() ?? {}) : {};
     // The Claude and Antigravity readers leave out what a forked thread copied from its parent.
     const forks = harness === "claude" || harness === "antigravity";
     for (let start = 0; start < threadIds.length; start += HOST_BATCH) {
@@ -632,12 +691,12 @@ export function createReportSource(
             threads: batch.map((threadId) => ({
               threadId,
               sessionIds: facts.get(threadId)?.sessionIds ?? [threadId],
-            ...(forks && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
-            ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
-            ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
-            ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
-          })),
-          ...((harness === "claude" || harness === "antigravity") && Object.keys(prices).length > 0 ? { prices } : {}),
+              ...(SINCE_HARNESSES.has(harness) && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
+              ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+              ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
+              ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
+            })),
+            ...(PRICED_HARNESSES.has(harness) && Object.keys(prices).length > 0 ? { prices } : {}),
           },
           { hostId, timeoutMs: HOST_TIMEOUT_MS },
         );
@@ -648,16 +707,7 @@ export function createReportSource(
         if (failure === undefined) failures.set(hostId, { at, delay: HOST_RETRY_MS });
         else if (at - failure.at >= failure.delay) failures.set(hostId, { at, delay: Math.min(failure.delay * 2, HOST_RETRY_MAX_MS) });
         if (failure === undefined) {
-          const what =
-            harness === "claude"
-              ? "Claude transcripts"
-              : harness === "antigravity"
-                ? "Antigravity transcripts"
-                : harness === "omp"
-                  ? "OMP session logs"
-                  : harness === "pi"
-                    ? "pi session logs"
-                    : "opencode's database";
+          const what = HARNESS_SOURCE_DESC[harness];
           bb.log.warn(`reading ${what} on ${hostId} failed, so Burn shows the last figures it read there and asks again after a growing wait: ${message(err)}`);
         }
         return;
@@ -681,7 +731,7 @@ export function createReportSource(
           const kept = await lastKept(threadId);
           // A session log is only ever appended to, so for pi and OMP a saved report with more spend is the fuller one.
           if (kept && (harness === "claude" || harness === "antigravity" ? kept.report.coverage !== "partial" : kept.report.cost.total > got.report.cost.total)) {
-            const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : "Claude";
+            const what = HARNESS_DISPLAY_NAME[harness];
             got = {
               ...kept,
               report: {
@@ -731,9 +781,9 @@ export function createReportSource(
     const reader = harnessOf(thread.providerId).reader;
     if (reader === "events") events.invalidate(thread.id);
     // These readers have no filesystem watch; read again after the provider finishes.
-    else if (reader === "opencode-db" || reader === "claude-log" || reader === "omp-log" || reader === "antigravity-log") {
+    else if (EVENT_REFRESH_READERS.has(reader)) {
       invalidate(thread.id);
-      if (reader === "claude-log" || reader === "omp-log" || thread.providerId === "opencode2") events.invalidate(thread.id);
+      if (reader !== "opencode-db" || thread.providerId === "opencode2") events.invalidate(thread.id);
     }
     opts.onChange([thread.id]);
   }
@@ -758,11 +808,12 @@ export function createReportSource(
   const logChanged = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
     if (disposed) return;
     invalidate(threadId);
-    if (logProviders.get(threadId) === "opencode2") events.invalidate(threadId);
+    const providerId = logProviders.get(threadId);
+    if (providerId !== undefined && providerId in EVENT_FALLBACK_NOTES) events.invalidate(threadId);
     opts.onChange([threadId]);
   });
   bb.events.on("experimental_thread.events", ({ thread }) => {
-    if (!["opencode-db", "claude-log", "omp-log", "antigravity-log"].includes(harnessOf(thread.providerId).reader)) return;
+    if (!EVENT_REFRESH_READERS.has(harnessOf(thread.providerId).reader)) return;
     remember(logProviders, thread.id, thread.providerId);
     logChanged(thread.id);
   });
@@ -797,7 +848,7 @@ export function createReportSource(
       });
       const factsInTime = await settlesBy(factsRun, until);
       // Nothing below awaits until every read is registered, so two callers never ask a host for the same thread.
-      const wanted = new Map<string, { hostId: string; harness: "pi" | "omp" | "opencode" | "claude" | "antigravity"; threadIds: string[] }>();
+      const wanted = new Map<string, { hostId: string; harness: HostHarness; threadIds: string[] }>();
       const eventTargets: Array<{ threadId: string; providerId: string }> = [];
       for (const { threadId, hostId, providerId } of looked) {
         if (fresh(threadId)) continue;
@@ -812,16 +863,7 @@ export function createReportSource(
           continue;
         }
         if (hostId === null || !hosts.connected(hostId) || hostDown(hostId)) continue;
-        const harness =
-          reader === "claude-log"
-            ? "claude"
-            : reader === "antigravity-log"
-              ? "antigravity"
-              : reader === "omp-log"
-                ? "omp"
-                : reader === "opencode-db"
-                  ? "opencode"
-                  : "pi";
+        const harness: HostHarness = (reader !== null && READER_TO_HARNESS[reader]) || "pi";
         const key = `${hostId}:${harness}`;
         const group = wanted.get(key) ?? { hostId, harness, threadIds: [] };
         group.threadIds.push(threadId);
@@ -870,28 +912,22 @@ export function createReportSource(
           ? { ...kept, report: { ...kept.report, coverage: "partial" as const, coverageNote: "Burn can no longer find this thread's pi session log, so these are the last figures it read." } }
           : kept;
         if (best) out.set(threadId, got ? best : { ...best, stale: true });
-        else if (
-          facts.get(threadId)?.providerId === "claude-code" ||
-          facts.get(threadId)?.providerId === "acp-omp" ||
-          facts.get(threadId)?.providerId === "opencode2"
-        ) {
-          const providerId = facts.get(threadId)!.providerId!;
-          const fallback = await events.reportOf(threadId, providerId);
-          if (fallback)
-            out.set(threadId, {
-              ...fallback,
-              source: "events",
-              report: {
-                ...fallback.report,
-                coverage: "partial",
-                coverageNote:
-                  providerId === "acp-omp"
-                    ? "Limited coverage: OMP session logs are unavailable. Only BB's recorded usage is shown; model calls, tokens and timing may be missing."
-                    : providerId === "opencode2"
-                      ? "Limited coverage: OpenCode's database is unavailable. Only BB's recorded usage is shown; model calls, cost and child sessions may be missing."
-                      : "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
-              },
-            });
+        else {
+          const providerId = facts.get(threadId)?.providerId;
+          const fallbackNote = providerId ? EVENT_FALLBACK_NOTES[providerId] : undefined;
+          if (providerId && fallbackNote) {
+            const fallback = await events.reportOf(threadId, providerId);
+            if (fallback)
+              out.set(threadId, {
+                ...fallback,
+                source: "events",
+                report: {
+                  ...fallback.report,
+                  coverage: "partial",
+                  coverageNote: fallbackNote,
+                },
+              });
+          }
         }
       });
       if (!factsInTime) {

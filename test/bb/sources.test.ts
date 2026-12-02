@@ -1532,3 +1532,57 @@ it("bounds concurrent threads.events.list calls when reading many event-backed t
   expect(peak).toBeLessThanOrEqual(8);
   await s.harness.lifecycle.dispose();
 });
+
+it("routes Kimi Code session identities to the host reader and refreshes on BB events", async () => {
+  const s = setup({ [id(1)]: { host: A, provider: "acp-kimi-code", sessions: ["session_a"] } });
+  s.costs[id(1)] = 3;
+  expect(await s.cost(id(1))).toEqual([3]);
+  expect(s.calls[0]?.input).toMatchObject({ harness: "kimi", threads: [{ sessionIds: ["session_a", id(1)] }] });
+  s.costs[id(1)] = 4;
+  await s.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: id(1), providerId: "acp-kimi-code" }), lastAssistantText: null });
+  expect(await s.cost(id(1))).toEqual([4]);
+  await s.harness.lifecycle.dispose();
+});
+
+it("falls back to BB usage if Kimi session logs are unavailable", async () => {
+  const s = setup({ [id(1)]: { host: A, provider: "acp-kimi-code" } }, { offline: [A] });
+  s.rows.push(requestEvent(id(1), "go", "ollama-cloud/kimi-k3.1-pro"), usageEvent(id(1), CODEX_1));
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.source).toBe("events");
+  expect(got?.report.coverage).toBe("partial");
+  expect(got?.report.coverageNote).toContain("Kimi Code session logs are unavailable");
+  expect(got?.report.calls).toBe(1);
+  expect(got?.report.cost.total).toBeGreaterThan(0);
+  expect(got?.report.estimated).toBe(true);
+  await s.harness.lifecycle.dispose();
+});
+
+it.each([
+  ["acp-dsh", "dsh"], ["acp-zcode", "zcode"], ["acp-mirror", "mirror"],
+  ["acp-minimax-code", "minimax"], ["acp-hermes-agent", "hermes"],
+])("routes %s to its host reader", async (provider, reader) => {
+  const s = setup({ [id(1)]: { host: A, provider, sessions: ["session_a"] } });
+  s.costs[id(1)] = 3;
+  expect(await s.cost(id(1))).toEqual([3]);
+  expect(s.calls[0]?.input).toMatchObject({ harness: reader, threads: [{ sessionIds: ["session_a", id(1)] }] });
+  await s.harness.lifecycle.dispose();
+});
+
+it.each([
+  ["acp-dsh", "ollama-cloud/deepseek-v4.1-flash", "DSH session logs are unavailable"],
+  ["acp-zcode", "ollama-cloud/glm-5.3", "ZCode database is unavailable"],
+  ["acp-mirror", "ollama-cloud/beam", "Mirror database is unavailable"],
+  ["acp-minimax-code", "ollama-cloud/minimax-m3.1-flash", "MiniMax Code history is unavailable"],
+  ["acp-hermes-agent", "ollama-cloud/gemma4", "Hermes database is unavailable"],
+] as const)("falls back to BB usage with Ollama Cloud rates for %s when offline", async (provider, model, expectedNote) => {
+  const s = setup({ [id(1)]: { host: A, provider } }, { offline: [A] });
+  s.rows.push(requestEvent(id(1), "go", model), usageEvent(id(1), CODEX_1));
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.source).toBe("events");
+  expect(got?.report.coverage).toBe("partial");
+  expect(got?.report.coverageNote).toContain(expectedNote);
+  expect(got?.report.calls).toBe(1);
+  expect(got?.report.cost.total).toBeGreaterThan(0);
+  expect(got?.report.estimated).toBe(true);
+  await s.harness.lifecycle.dispose();
+});

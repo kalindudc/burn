@@ -14,6 +14,50 @@ export interface PriceRow extends Rates {
 
 export type PriceTable = Readonly<Record<string, PriceRow>>;
 
+/** Ollama Cloud's published USD per million tokens, checked 2026-12-01 (https://ollama.com/pricing).
+ * Only fully qualified `ollama-cloud/*` model IDs are priced automatically; the same model on another
+ * provider can cost differently. Ollama does not publish a separate cache-write rate.
+ */
+export const OLLAMA_MODEL_PRICES: PriceTable = {
+  beam: { input: 0.125, cacheRead: 0.015, output: 0.4, cacheWrite: 0 },
+  "deepseek-v4.1-flash": { input: 0.3, cacheRead: 0.006, output: 1.2, cacheWrite: 0 },
+  "deepseek-v4-pro": { input: 1.32, cacheRead: 0.044, output: 3.96, cacheWrite: 0 },
+  gemma4: { input: 0.14, cacheRead: 0.05, output: 0.4, cacheWrite: 0 },
+  "gemma4:31b": { input: 0.14, cacheRead: 0.05, output: 0.4, cacheWrite: 0 },
+  "glm-5.3": { input: 1.4, cacheRead: 0.26, output: 4.4, cacheWrite: 0 },
+  "glm-5.3-flash": { input: 0.15, cacheRead: 0.03, output: 0.5, cacheWrite: 0 },
+  "glm-5.2": { input: 1.4, cacheRead: 0.26, output: 4.4, cacheWrite: 0 },
+  "gpt-oss:120b": { input: 0.15, cacheRead: 0.014, output: 0.6, cacheWrite: 0 },
+  "gpt-oss:20b": { input: 0.07, cacheRead: 0.035, output: 0.3, cacheWrite: 0 },
+  hy4: { input: 0.834, cacheRead: 0.042, output: 2.501, cacheWrite: 0 },
+  "inkling-2-small": { input: 0.3, cacheRead: 0.03, output: 1, cacheWrite: 0 },
+  "kimi-k3.1-pro": { input: 2, cacheRead: 0.2, output: 10, cacheWrite: 0 },
+  "kimi-k3": { input: 3, cacheRead: 0.3, output: 15, cacheWrite: 0 },
+  "kimi-k2.7-code": { input: 0.95, cacheRead: 0.19, output: 4, cacheWrite: 0 },
+  "kimi-k2.6": { input: 0.95, cacheRead: 0.16, output: 4, cacheWrite: 0 },
+  "mimo-v2.6-flash": { input: 0.14, cacheRead: 0.0028, output: 0.28, cacheWrite: 0 },
+  "mimo-v2.6-pro": { input: 0.435, cacheRead: 0.0036, output: 0.87, cacheWrite: 0 },
+  "minimax-m3.1-flash": { input: 0.15, cacheRead: 0.015, output: 0.6, cacheWrite: 0 },
+  "minimax-m3": { input: 0.6, cacheRead: 0.12, output: 2.4, cacheWrite: 0 },
+  "mistral-large-4": { input: 0.7, cacheRead: 0.07, output: 2.1, cacheWrite: 0 },
+  "muse-spark-open": { input: 1.25, cacheRead: 0.15, output: 4.25, cacheWrite: 0 },
+  "nemotron-3-super": { input: 0.015, cacheRead: 0.015, output: 0.6, cacheWrite: 0 },
+  "nemotron-3-ultra": { input: 0.1, cacheRead: 0.1, output: 3, cacheWrite: 0 },
+};
+
+export const OLLAMA_KIMI_PRICES: PriceTable = {
+  "ollama-cloud/kimi-k3.1-pro": OLLAMA_MODEL_PRICES["kimi-k3.1-pro"]!,
+  "ollama-cloud/kimi-k3": OLLAMA_MODEL_PRICES["kimi-k3"]!,
+  "ollama-cloud/kimi-k2.7-code": OLLAMA_MODEL_PRICES["kimi-k2.7-code"]!,
+  "ollama-cloud/kimi-k2.6": OLLAMA_MODEL_PRICES["kimi-k2.6"]!,
+};
+
+export const OLLAMA_CLOUD_PRICES: PriceTable = {
+  ...Object.fromEntries(Object.entries(OLLAMA_MODEL_PRICES).map(([id, row]) => [`ollama-cloud/${id}`, row])),
+  "ollama-cloud/deepseek-v4-pro:0813": OLLAMA_MODEL_PRICES["deepseek-v4-pro"]!,
+  "ollama-cloud/deepseek-v4.1-flash:1017": OLLAMA_MODEL_PRICES["deepseek-v4.1-flash"]!,
+};
+
 // Copied from pi-ai 1.5.2's ANTHROPIC_MODELS and OPENAI_CODEX_MODELS; test/prices.test.ts fails when pi's prices change.
 // Models pi has since dropped keep their last price, so older threads still cost what they did.
 export const ANTHROPIC_PRICES: PriceTable = {

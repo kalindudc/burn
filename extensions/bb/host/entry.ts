@@ -5,8 +5,14 @@ import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { CHANGED_MAX, hostContract, hostSignals } from "./contract.js";
 import { createAntigravitySessions } from "./antigravity-sessions.js";
 import { createClaudeSessions, claudeProjectsDir } from "./claude-sessions.js";
+import { createDshSessions, dshSessionsDir } from "./dsh-sessions.js";
+import { createHermesSessions, hermesDir } from "./hermes-sessions.js";
+import { createKimiSessions, kimiSessionsDir } from "./kimi-sessions.js";
+import { createMinimaxSessions, minimaxPaths } from "./minimax-sessions.js";
+import { createMirrorSessions, mirrorDbPath } from "./mirror-sessions.js";
 import { createOpencodeDb, opencodeDbPath } from "./opencode-db.js";
 import { createPiSessions, hintedDir, isAccessDenied, ompSessionDir, piSessionDirs, type PiSessions } from "./pi-sessions.js";
+import { createZcodeSessions, zcodePaths } from "./zcode-sessions.js";
 import { usageReportSchema } from "../schema.js";
 
 type Context = ExperimentalHostRpcContext<typeof hostSignals>;
@@ -50,15 +56,39 @@ export function createHostEntry(opts: {
   watchWaitMs?: number;
   claudeDir?: string;
   antigravityDir?: string;
+  kimiDir?: string;
+  dshDir?: string;
+  zcodeMapping?: string;
+  zcodeDatabase?: string;
+  mirrorDb?: string;
+  minimaxDb?: string;
+  minimaxSessionsDir?: string;
+  hermesDir?: string;
 } = {}) {
-  const claude = createClaudeSessions({ dir: opts.claudeDir ?? claudeProjectsDir() });
+  const hermesPath = opts.hermesDir ?? hermesDir();
+  const hermes = createHermesSessions({ dir: hermesPath });
+  const mpaths = minimaxPaths();
+  const minimaxPath = opts.minimaxDb ?? mpaths.database;
+  const minimax = createMinimaxSessions({ path: minimaxPath, ...(opts.minimaxSessionsDir ? { sessionsDir: opts.minimaxSessionsDir } : opts.minimaxDb ? {} : { sessionsDir: mpaths.sessionsDir }) });
+  const mirrorPath = opts.mirrorDb ?? mirrorDbPath();
+  const mirror = createMirrorSessions({ path: mirrorPath });
+  const dshDir = opts.dshDir ?? dshSessionsDir();
+  const dsh = createDshSessions({ dir: dshDir });
+  const zpaths = zcodePaths();
+  const zcodeDb = opts.zcodeDatabase ?? zpaths.database;
+  const zcode = createZcodeSessions({ mapping: opts.zcodeMapping ?? zpaths.mapping, database: zcodeDb });
+  const kimiDir = opts.kimiDir ?? kimiSessionsDir();
+  const kimi = createKimiSessions({ dir: kimiDir });
+  const claudeDir = opts.claudeDir ?? claudeProjectsDir();
+  const claude = createClaudeSessions({ dir: claudeDir });
   // Without a fixed directory each conversation is looked up where Antigravity Provider + bound it, then in the host's profiles.
   const antigravity = createAntigravitySessions({ dir: opts.antigravityDir, modelsPath: opts.opencodeModels });
   const locate = opts.piDirs ?? ((hostDataDir) => piSessionDirs({ hostDataDir }));
   let pi: { dirs: readonly string[]; sessions: PiSessions } | null = null;
   const ompDir = opts.ompDir ?? ompSessionDir();
   const omp = createPiSessions({ dir: ompDir, layout: "omp" });
-  const opencode = createOpencodeDb({ path: opts.opencodeDb ?? opencodeDbPath(), modelsPath: opts.opencodeModels });
+  const opencodePath = opts.opencodeDb ?? opencodeDbPath();
+  const opencode = createOpencodeDb({ path: opencodePath, modelsPath: opts.opencodeModels });
   const watchWaitMs = opts.watchWaitMs ?? WATCH_WAIT_MS;
   const watches = new Map<string, Watch>();
   // One bad log should cost its own thread's figures, not the batch's; the warning is once per thread so a live read does not flood the log.
@@ -159,11 +189,17 @@ export function createHostEntry(opts: {
           const unwatched = elsewhere === undefined ? {} : { unwatched: true };
           let got;
           try {
-            got = harness === "claude"
-                ? await claude.reportOf(sessionIds, timeZone, { since, parentSessionIds, prices })
-                : harness === "antigravity" ? await antigravity.reportOf(sessionIds, timeZone, { prices, since, parentSessionIds, provider: providerId })
-                : harness === "opencode" ? await opencode.reportOf(sessionIds, timeZone)
-                : harness === "omp" ? await omp.reportOf(sessionIds, timeZone) : await piOf(context).sessions.reportOf(sessionIds, timeZone, elsewhere);
+            got = harness === "hermes" ? await hermes.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "minimax" ? await minimax.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "mirror" ? await mirror.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "dsh" ? await dsh.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "zcode" ? await zcode.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "kimi" ? await kimi.reportOf(sessionIds, timeZone, { since, prices })
+              : harness === "claude" ? await claude.reportOf(sessionIds, timeZone, { since, parentSessionIds, prices })
+              : harness === "antigravity" ? await antigravity.reportOf(sessionIds, timeZone, { prices, since, parentSessionIds, provider: providerId })
+              : harness === "opencode" ? await opencode.reportOf(sessionIds, timeZone)
+              : harness === "omp" ? await omp.reportOf(sessionIds, timeZone)
+              : await piOf(context).sessions.reportOf(sessionIds, timeZone, elsewhere);
           } catch (err) {
             // A log this worker may not read costs only its own thread, which keeps its last figures.
             if (harness !== "pi" || !isAccessDenied(err)) throw err;
@@ -185,7 +221,19 @@ export function createHostEntry(opts: {
           }
           reports.push({ threadId, report: parsed?.success ? parsed.data : null, at: parsed?.success ? (got?.at ?? null) : null, ...unwatched });
         }
-        return { dir: harness === "omp" ? ompDir : harness === "antigravity" ? antigravity.dirs.join(", ") : piOf(context).dirs.join(", "), reports };
+        const dir =
+          harness === "omp" ? ompDir
+          : harness === "antigravity" ? antigravity.dirs.join(", ")
+          : harness === "claude" ? claudeDir
+          : harness === "opencode" ? opencodePath
+          : harness === "kimi" ? kimiDir
+          : harness === "dsh" ? dshDir
+          : harness === "zcode" ? zcodeDb
+          : harness === "mirror" ? mirrorPath
+          : harness === "minimax" ? minimaxPath
+          : harness === "hermes" ? hermesPath
+          : piOf(context).dirs.join(", ");
+        return { dir, reports };
       },
     },
   });

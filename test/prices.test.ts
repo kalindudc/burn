@@ -1,7 +1,7 @@
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { OPENAI_CODEX_MODELS } from "@earendil-works/pi-ai/providers/openai-codex.models";
 import { describe, expect, it } from "vitest";
-import { ANTHROPIC_PRICES, listCost, OPENAI_CODEX_PRICES, parsePriceOverrides, priceOf, withPrices } from "../src/prices.js";
+import { ANTHROPIC_PRICES, GOOGLE_GEMINI_PRICES, listCost, OPENAI_CODEX_PRICES, parsePriceOverrides, priceOf, withPrices } from "../src/prices.js";
 
 const chatCosts = (models: Record<string, { id: string; type?: string; cost: unknown }>) =>
   Object.fromEntries(
@@ -95,5 +95,19 @@ describe("GPT-6.2 pricing", () => {
     expect(cost.cacheRead).toBeCloseTo(cacheRead * 2 * 100_000 / 1e6);
     expect(cost.output).toBeCloseTo(output * 1.5 * 1000 / 1e6);
     expect(listCost(price, overThreshold, { tiers: false }).input).toBeCloseTo(input * 172_001 / 1e6);
+  });
+});
+
+describe("Gemini 4 pricing", () => {
+  it.each([
+    ["gemini-4-carbon", 4, 0.2, 20],
+    ["gemini-4-argon", 4, 0.2, 20],
+    ["gemini-4-neon", 3, 0.15, 15],
+    ["gemini-4-hydrogen", 1.5, 0.075, 7.5],
+  ] as const)("prices %s at Google's Standard rates", (model, input, cacheRead, output) => {
+    const price = priceOf(GOOGLE_GEMINI_PRICES, model)!;
+    expect(price).toMatchObject({ input, cacheRead, output, cacheWrite: 0 });
+    const cost = listCost(price, tokens({ input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 }), { tiers: true });
+    expect(cost.total).toBeCloseTo(input + cacheRead + output);
   });
 });

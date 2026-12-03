@@ -7,6 +7,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    execArgv: ["--no-experimental-webstorage"],
     globals: true,
     include: ["test/**/*.test.ts", "test/**/*.test.tsx"],
   },

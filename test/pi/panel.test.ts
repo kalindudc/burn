@@ -7,7 +7,7 @@ import { dayKey } from "../../src/report.js";
 import { dayRow, sampleReport } from "../helpers.js";
 
 const KEY = { tab: "\t", shiftTab: "\x1b[Z", left: "\x1b[D", right: "\x1b[C", up: "\x1b[A", down: "\x1b[B", enter: "\r", esc: "\x1b" };
-const NOW = Date.UTC(2026, 9, 18, 13, 12, 0);
+const NOW = new Date(2026, 9, 18, 13, 12, 0).getTime();
 const WIDTHS = [40, 60, 80, 120];
 const text = (lines: string[]) => lines.join("\n");
 
@@ -16,7 +16,7 @@ const tagged: PanelTheme = { ...PLAIN, inverse: (t) => `[${t}]` };
 function panel(over: Partial<PanelOptions> = {}) {
   const done = vi.fn();
   const requestRender = vi.fn();
-  const p = new BurnPanel({ report: sampleReport(), budget: null, theme: PLAIN, done, requestRender, rows: () => 60, now: () => NOW, ...over });
+  const p = new BurnPanel({ report: sampleReport({ startedAt: NOW - 72 * 60_000, updatedAt: NOW }), budget: null, theme: PLAIN, done, requestRender, rows: () => 60, now: () => NOW, ...over });
   return { p, done, requestRender };
 }
 

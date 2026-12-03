@@ -4,6 +4,25 @@ Notable changes to Burn, newest first.
 
 Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on are tagged `vX.Y.Z` in this repository; earlier versions were not tagged. Each release's commit message has the full detail, including how the release was checked.
 
+## 0.13.0 - 2026-12-03
+
+Burn now shows native usage for Antigravity, Antigravity Provider +, Kimi Code, and Grok Build threads in BB. It also does less work when many threads are active or have spend to display.
+
+- **Antigravity threads show calls, tokens, and estimated spend.** Burn reads `agy` transcripts for both providers and uses price overrides, the OpenCode model catalog, or built-in list prices. It counts each step once, keeps steps it already saw through compaction, and excludes copied history from forks. Missing transcript history is marked partial. ([#25](https://github.com/kalindudc/burn/issues/25), [#26](https://github.com/kalindudc/burn/pull/26), [#27](https://github.com/kalindudc/burn/pull/27))
+- **Kimi Code threads show usage from their native session logs.** Burn counts model calls from turns, compaction, prompt prediction, and native agents. It estimates recognized Ollama Cloud models at list prices and falls back to limited BB event coverage when logs are unavailable. Unpriced usage still shows tokens, and fork coverage is partial. ([#16](https://github.com/kalindudc/burn/issues/16), [#17](https://github.com/kalindudc/burn/pull/17))
+- **Grok Build threads show persisted usage and cost.** Burn reads per-turn summaries, including model call counts and token breakdowns. It uses Grok's recorded cost when available and estimates it from known prices otherwise. Unpriced models still show tokens. The summaries do not include prompts or per-call durations. ([#45](https://github.com/kalindudc/burn/pull/45))
+- **Gemini 4 Carbon and Argon use Google's current Standard rates.** Estimates no longer use the expired introductory prices. ([#37](https://github.com/kalindudc/burn/issues/37), [#38](https://github.com/kalindudc/burn/pull/38))
+- **Burn puts less load on busy BB servers.** It limits parallel event reads, shares duplicate in-flight reads, and reuses per-thread cost rows instead of recalculating every row on each change. For a working thread, Burn acts on the first event notice immediately and folds the next three seconds of notices into one refresh. Idle or failed threads still refresh immediately. ([#29](https://github.com/kalindudc/burn/issues/29), [#28](https://github.com/kalindudc/burn/pull/28), [#30](https://github.com/kalindudc/burn/pull/30), [#31](https://github.com/kalindudc/burn/pull/31))
+- **Checks run on Node 24 and 26.** The tests no longer need a Node 26 workaround, and the Pi panel and BB chip tests no longer depend on the local time zone or how quickly the first usage read completes. ([#42](https://github.com/kalindudc/burn/pull/42), [#43](https://github.com/kalindudc/burn/pull/43), [#44](https://github.com/kalindudc/burn/pull/44))
+- The contributing guide now leaves changelog edits to the maintainer at release time, and pull requests that edit the changelog receive an automated review. ([policy change](https://github.com/kalindudc/burn/commit/8287fe8fbee9821719e578b0f38ad49a2272e97b))
+
+### Contributors
+
+- [Sergey Dreyzin](https://github.com/serjdrej) reported and added Antigravity usage ([#25](https://github.com/kalindudc/burn/issues/25), [#26](https://github.com/kalindudc/burn/pull/26)) and contributed the Grok Build reader ([#45](https://github.com/kalindudc/burn/pull/45)).
+- [Artur Karapetyan](https://github.com/architawr) extended Antigravity support ([#27](https://github.com/kalindudc/burn/pull/27)) and reported and fixed the busy-server performance problems ([#29](https://github.com/kalindudc/burn/issues/29), [#28](https://github.com/kalindudc/burn/pull/28), [#30](https://github.com/kalindudc/burn/pull/30), [#31](https://github.com/kalindudc/burn/pull/31)).
+- [@moskvini](https://github.com/moskvini) requested and contributed Kimi Code usage and Ollama Cloud pricing ([#16](https://github.com/kalindudc/burn/issues/16), [#17](https://github.com/kalindudc/burn/pull/17)).
+- [Jake Lancaster](https://github.com/lanjak) reported and corrected the Gemini 4 rates ([#37](https://github.com/kalindudc/burn/issues/37), [#38](https://github.com/kalindudc/burn/pull/38)) and reported and fixed the test failures on Node 26, in time zones ahead of UTC, and during chip loading ([#39](https://github.com/kalindudc/burn/issues/39), [#40](https://github.com/kalindudc/burn/issues/40), [#41](https://github.com/kalindudc/burn/issues/41), [#42](https://github.com/kalindudc/burn/pull/42), [#43](https://github.com/kalindudc/burn/pull/43), [#44](https://github.com/kalindudc/burn/pull/44)).
+
 ## 0.12.0 - 2026-11-28
 
 Burn adds spend graphs and agent budget tools in BB, fixes early budget stops in BB-managed Pi, and restores usage figures for OpenCode v2 threads.

@@ -1,9 +1,9 @@
-import { ANTHROPIC_PRICES, OLLAMA_KIMI_PRICES, OPENAI_CODEX_PRICES, type PriceOverrides, type PriceTable, withPrices } from "../../src/prices.js";
+import { ANTHROPIC_PRICES, GROK_PRICES, OLLAMA_KIMI_PRICES, OPENAI_CODEX_PRICES, type PriceOverrides, type PriceTable, withPrices } from "../../src/prices.js";
 
 /** How Burn reads one bb provider's threads. */
 export interface Harness {
-  /** "pi-log": the host entry reads pi's session logs; "opencode-db": opencode's own database; "antigravity-log": agy's transcript logs; "events": the usage bb records. */
-  reader: "pi-log" | "omp-log" | "opencode-db" | "claude-log" | "antigravity-log" | "kimi-log" | "events";
+  /** "pi-log": the host entry reads pi's session logs; "opencode-db": opencode's own database; "antigravity-log": agy's transcript logs; "kimi-log": Kimi Code logs; "grok-usage": Grok Build's persisted usage; "events": the usage bb records. */
+  reader: "pi-log" | "omp-log" | "opencode-db" | "claude-log" | "antigravity-log" | "kimi-log" | "grok-usage" | "events";
   /** The list prices for tokens of a session that records no cost; null to show tokens. */
   prices: PriceTable | null;
   /** Whether inputTokens includes cached and cache-write tokens; null when unknown. */
@@ -24,6 +24,7 @@ const HARNESSES: Readonly<Record<string, Harness>> = {
   // Both Antigravity providers run agy, which keeps one transcript per conversation on the host that ran it.
   "acp-antigravity": { reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true },
   "antigravity-plus": { reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true },
+  "acp-grok": { reader: "grok-usage", prices: GROK_PRICES, cacheInInput: true, perCall: false },
   codex: { reader: "events", prices: OPENAI_CODEX_PRICES, cacheInInput: true, perCall: true, separateChildCounters: true },
   "acp-kimi-code": { reader: "kimi-log", prices: OLLAMA_KIMI_PRICES, cacheInInput: false, perCall: true },
   "claude-code": { reader: "claude-log", prices: ANTHROPIC_PRICES, cacheInInput: false, perCall: false },
@@ -31,7 +32,7 @@ const HARNESSES: Readonly<Record<string, Harness>> = {
 
 const OTHER: Harness = { reader: "events", prices: null, cacheInInput: null, perCall: false };
 
-const NAMES: Readonly<Record<string, string>> = { pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", "acp-antigravity": "Antigravity", "antigravity-plus": "Antigravity Provider +", codex: "Codex", "claude-code": "Claude Code", "acp-kimi-code": "Kimi Code" };
+const NAMES: Readonly<Record<string, string>> = { pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", "acp-antigravity": "Antigravity", "antigravity-plus": "Antigravity Provider +", "acp-grok": "Grok Build", codex: "Codex", "claude-code": "Claude Code", "acp-kimi-code": "Kimi Code" };
 
 /** A bb provider's name for people; one Burn does not know reads as its id. */
 export const harnessName = (providerId: string): string => (Object.hasOwn(NAMES, providerId) ? (NAMES[providerId] as string) : providerId);

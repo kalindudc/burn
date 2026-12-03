@@ -6,7 +6,7 @@ import type { ThreadDirectory } from "./directory.js";
 import { throttleByKey } from "./coalesce.js";
 import { createEventReader, EVENT_READ_QUIET_MS } from "./events.js";
 import { type Harness, harnessOf } from "./harnesses.js";
-import { HOST_BATCH, hostContract, hostSignals } from "./host/contract.js";
+import { HOST_BATCH, hostContract, hostSignals, type HostHarness } from "./host/contract.js";
 import { createHostWatch } from "./hosts.js";
 import { sessionStem } from "./host/pi-sessions.js";
 import { logKey } from "./keys.js";
@@ -598,13 +598,13 @@ export function createReportSource(
 
   async function ask(
     hostId: string,
-    harness: "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi",
+    harness: HostHarness,
     threadIds: string[],
     answers: Map<string, LogReport | null>,
   ): Promise<void> {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     // Host readers that price tokens themselves take Burn's overrides; pi and opencode record their own cost.
-    const prices = harness === "claude" || harness === "antigravity" || harness === "kimi" ? (opts.overrides?.() ?? {}) : {};
+    const prices = harness === "claude" || harness === "antigravity" || harness === "kimi" || harness === "grok" ? (opts.overrides?.() ?? {}) : {};
     // The Claude and Antigravity readers leave out what a forked thread copied from its parent.
     const forks = harness === "claude" || harness === "antigravity";
     for (let start = 0; start < threadIds.length; start += HOST_BATCH) {
@@ -632,12 +632,12 @@ export function createReportSource(
             threads: batch.map((threadId) => ({
               threadId,
               sessionIds: facts.get(threadId)?.sessionIds ?? [threadId],
-              ...((forks || harness === "kimi") && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
+              ...((forks || harness === "kimi" || harness === "grok") && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
               ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
               ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
               ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
             })),
-            ...((harness === "claude" || harness === "antigravity" || harness === "kimi") && Object.keys(prices).length > 0 ? { prices } : {}),
+            ...((harness === "claude" || harness === "antigravity" || harness === "kimi" || harness === "grok") && Object.keys(prices).length > 0 ? { prices } : {}),
           },
           { hostId, timeoutMs: HOST_TIMEOUT_MS },
         );
@@ -655,11 +655,13 @@ export function createReportSource(
                 ? "Antigravity transcripts"
                 : harness === "kimi"
                   ? "Kimi Code logs"
-                  : harness === "omp"
-                    ? "OMP session logs"
-                    : harness === "pi"
-                      ? "pi session logs"
-                      : "opencode's database";
+                  : harness === "grok"
+                    ? "Grok Build usage files"
+                    : harness === "omp"
+                      ? "OMP session logs"
+                      : harness === "pi"
+                        ? "pi session logs"
+                        : "opencode's database";
           bb.log.warn(`reading ${what} on ${hostId} failed, so Burn shows the last figures it read there and asks again after a growing wait: ${message(err)}`);
         }
         return;
@@ -683,7 +685,7 @@ export function createReportSource(
           const kept = await lastKept(threadId);
           // A session log is only ever appended to, so for pi and OMP a saved report with more spend is the fuller one.
           if (kept && (harness === "claude" || harness === "antigravity" ? kept.report.coverage !== "partial" : kept.report.cost.total > got.report.cost.total)) {
-            const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : harness === "kimi" ? "Kimi Code" : "Claude";
+            const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : harness === "kimi" ? "Kimi Code" : harness === "grok" ? "Grok Build" : "Claude";
             got = {
               ...kept,
               report: {
@@ -733,7 +735,7 @@ export function createReportSource(
     const reader = harnessOf(thread.providerId).reader;
     if (reader === "events") events.invalidate(thread.id);
     // These readers have no filesystem watch; read again after the provider finishes.
-    else if (reader === "opencode-db" || reader === "claude-log" || reader === "omp-log" || reader === "antigravity-log" || reader === "kimi-log") {
+    else if (reader === "opencode-db" || reader === "claude-log" || reader === "omp-log" || reader === "antigravity-log" || reader === "kimi-log" || reader === "grok-usage") {
       invalidate(thread.id);
       if (reader === "claude-log" || reader === "omp-log" || reader === "kimi-log" || thread.providerId === "opencode2") events.invalidate(thread.id);
     }
@@ -765,7 +767,7 @@ export function createReportSource(
     opts.onChange([threadId]);
   });
   bb.events.on("experimental_thread.events", ({ thread }) => {
-    if (!["opencode-db", "claude-log", "omp-log", "antigravity-log", "kimi-log"].includes(harnessOf(thread.providerId).reader)) return;
+    if (!["opencode-db", "claude-log", "omp-log", "antigravity-log", "kimi-log", "grok-usage"].includes(harnessOf(thread.providerId).reader)) return;
     remember(logProviders, thread.id, thread.providerId);
     logChanged(thread.id);
   });
@@ -800,7 +802,7 @@ export function createReportSource(
       });
       const factsInTime = await settlesBy(factsRun, until);
       // Nothing below awaits until every read is registered, so two callers never ask a host for the same thread.
-      const wanted = new Map<string, { hostId: string; harness: "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi"; threadIds: string[] }>();
+      const wanted = new Map<string, { hostId: string; harness: HostHarness; threadIds: string[] }>();
       const eventTargets: Array<{ threadId: string; providerId: string }> = [];
       for (const { threadId, hostId, providerId } of looked) {
         if (fresh(threadId)) continue;
@@ -815,18 +817,20 @@ export function createReportSource(
           continue;
         }
         if (hostId === null || !hosts.connected(hostId) || hostDown(hostId)) continue;
-        const harness =
+        const harness: HostHarness =
           reader === "claude-log"
             ? "claude"
             : reader === "antigravity-log"
               ? "antigravity"
               : reader === "kimi-log"
                 ? "kimi"
-                : reader === "omp-log"
-                  ? "omp"
-                  : reader === "opencode-db"
-                    ? "opencode"
-                    : "pi";
+                : reader === "grok-usage"
+                  ? "grok"
+                  : reader === "omp-log"
+                    ? "omp"
+                    : reader === "opencode-db"
+                      ? "opencode"
+                      : "pi";
         const key = `${hostId}:${harness}`;
         const group = wanted.get(key) ?? { hostId, harness, threadIds: [] };
         group.threadIds.push(threadId);

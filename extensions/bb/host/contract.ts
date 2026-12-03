@@ -9,14 +9,17 @@ export const CHANGED_MAX = 512;
 
 const threadId = z.string().regex(THREAD_ID);
 
+const harnessSchema = z.enum(["pi", "omp", "opencode", "claude", "antigravity", "kimi", "grok"]);
+export type HostHarness = z.infer<typeof harnessSchema>;
+
 /**
  * What the server asks the Burn host entry on each machine. `harness` names the
- * agent whose usage to read: pi, OMP, Claude, Antigravity or Kimi session logs, or opencode's database.
+ * agent whose usage to read: pi, OMP, Claude, Antigravity, Kimi or Grok Build logs, or opencode's database.
  */
 export const hostContract = defineRpcContract({
   reports: {
     input: z.object({
-      harness: z.enum(["pi", "omp", "opencode", "claude", "antigravity", "kimi"]),
+      harness: harnessSchema,
       /** The bb server's IANA zone, so `days` are its local days whatever the host's zone. */
       timeZone: z.string().max(100),
       /** Burn's price overrides from settings, for readers that price tokens themselves. */

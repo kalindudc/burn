@@ -543,6 +543,26 @@ describe("createReportSource", () => {
     expect(s.calls).toHaveLength(before);
   });
 
+  it("reads a Grok Build thread on its own host and refreshes when BB goes idle", async () => {
+    const session = "01111111-1111-7111-8111-111111111111";
+    const thread = id(1);
+    const prices = { "grok-4.7": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 } };
+    const s = setup({ [thread]: { host: B, provider: "acp-grok", sessions: [session] } }, { overrides: () => prices });
+    s.costs[thread] = 7;
+    expect(await s.cost(thread)).toEqual([7]);
+    expect(s.calls[0]).toMatchObject({
+      hostId: B,
+      input: { harness: "grok", prices, threads: [{ threadId: thread, sessionIds: [session, thread] }] },
+    });
+    s.costs[thread] = 9;
+    await s.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: thread, providerId: "acp-grok", status: "idle" }),
+      lastAssistantText: null,
+    });
+    expect(await s.cost(thread)).toEqual([9]);
+    await s.harness.lifecycle.dispose();
+  });
+
   it("asks the host for an Antigravity thread with its providerThreadId and priceOverrides, and refreshes on events and idle", async () => {
     const prices = { "gemini-4-hydrogen-high": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 } };
     const s = setup(

@@ -169,6 +169,19 @@ export const ANTIGRAVITY_PRICES: PriceTable = {
   "gpt-oss-120b": { input: 0.09, output: 0.36, cacheRead: 0, cacheWrite: 0 },
 };
 
+// From models.dev (`xai` provider) and verified against Grok Build's costUsdTicks for grok-4.7-build.
+export const GROK_PRICES: PriceTable = {
+  "grok-4.7": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+  "grok-4.7-build": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+  "grok-4.7-build-fast": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+  "grok-4.6": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+  "grok-4.5": { input: 2, output: 6, cacheRead: 0.3, cacheWrite: 0 },
+  "grok-4.3": { input: 1.25, output: 2.5, cacheRead: 0.2, cacheWrite: 0 },
+  "grok-4.20-0309-non-reasoning": { input: 1.25, output: 2.5, cacheRead: 0.2, cacheWrite: 0 },
+  "grok-4.20-0309-reasoning": { input: 1.25, output: 2.5, cacheRead: 0.2, cacheWrite: 0 },
+  "grok-4.20-multi-agent-0309": { input: 1.25, output: 2.5, cacheRead: 0.2, cacheWrite: 0 },
+};
+
 /** Per-model rates from Burn's settings, laid over the built-in table. */
 export type PriceOverrides = Readonly<Record<string, PriceRow>>;
 

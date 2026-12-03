@@ -80,6 +80,16 @@ it("keeps the aggregate turn cost when the per-model rows do not cover it", asyn
   });
 });
 
+it("estimates cache-creation tokens at the input rate, matching Grok's recorded cost", async () => {
+  const { write, sessions } = setup();
+  const { costUsdTicks, ...noTicks } = usage;
+  write(session, [{ ...turn, ...noTicks, costUsdTicks: undefined, modelUsage: { "grok-4.7-build": noTicks } }]);
+  const got = await sessions.reportOf([session], "UTC");
+  expect(got?.report).toMatchObject({ estimated: true, possiblyUnpriced: false, tokens: { cacheWrite: 10 } });
+  expect(got?.report.cost.cacheWrite).toBeCloseTo(0.00002, 12);
+  expect(got?.report.cost.total).toBeCloseTo(costUsdTicks / 10_000_000_000, 12);
+});
+
 it("reads agent-host usage.json without costUsdTicks and estimates cost from GROK_PRICES", async () => {
   const { dir } = setup();
   const sessionDir = join(dir, "agent-host", "sessions", session);

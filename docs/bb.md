@@ -6,6 +6,8 @@ The bb plugin shows what every thread has cost, whatever harness runs it: pi, OM
 
 The chip sits beside the context circle under the prompt box. Like pi's footer, it shows the thread's own cost. While the thread works, and for a moment after its cost changes, it also shows what the last prompt added. Near or over its budget, it shows the budget instead. Click it for a card with the breakdown: where the money went, a chart of each call, the models used, and the total with the thread's child threads, such as minions. From the card you can open the Burn tab in the side panel, set a budget for the thread, or copy a summary.
 
+While Burn reads a thread's figures, the chip pulses softly. A thread opened before on this device shows the amount its chip last showed here until the new figures arrive; Burn keeps that amount in the browser's storage for the 300 threads seen most recently, and shows none kept under other discounts, price overrides or Thread budget. If the read fails, the chip keeps that amount, stops pulsing and says in its tooltip that it could not update it.
+
 On a phone, bb shows the row under the prompt box only while the prompt box is expanded. Until then, a flame button in the thread header stands in for the chip and opens the same card.
 
 ![The Burn card above the chip: $4.27 for this thread, $4.40 with its child thread](../assets/screenshots/bb-chip-card.png)

@@ -69,6 +69,10 @@ Burn warns at 80% and at 100% of a thread's budget. It never stops a thread unle
 
 An over-budget or stopped-thread notification stays on screen until you close it. The others close after 10 to 15 seconds. bb's notification center, behind the bell in the sidebar, keeps every Burn notification, so you can read one you missed.
 
+Burn messages the parent when a child reaches 90% or 100% of its BB budget. Change **Parent budget warning (%)** in Burn's settings to move the early warning to any whole percentage from 1 to 99. If a single usage update crosses both thresholds, the parent only hears that the budget was reached. The message also says if Burn stopped the child, including stops caused by a shared budget.
+
+For a workflow worker without a parent, the message goes to its lifecycle owner. These messages are separate from **Budget alerts**, and Burn respects the child's **Notify parent: Off** setting. A message can wake an idle parent. If Burn also stops the parent in the same budget check, it leaves the parent stopped and shows the usual stop notifications instead.
+
 Set a thread's own budget from the chip, the thread menu or the Burn tab. The **Thread budget** setting applies to every thread without its own.
 
 BB owns budget stops for its Pi threads and uses discounted spend. The Burn extension is inactive in BB-managed Pi sessions. Burn still accepts reports from older extensions, but tells them not to stop runs or send expensive-turn notices. Restart older sessions that may still be using a cached policy. A budget reported only by an older Pi extension can still appear in BB. To enforce it, set it in the Burn editor.

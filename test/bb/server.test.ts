@@ -25,6 +25,8 @@ type Options = {
   descendants?: Record<string, string[]>;
   parents?: Record<string, string>;
   owners?: Record<string, string>;
+  parentNotifications?: Record<string, "auto" | "stuck" | "off">;
+  archived?: Set<string>;
   deleted?: Set<string>;
   titles?: Record<string, string>;
   /** Session log entries per thread, as the Burn host entry on the thread's machine reads them. */
@@ -97,18 +99,22 @@ async function setup(opts: Options = {}) {
               ? [{ type: "thread/identity", threadId: args.threadId, seq: 1, data: { providerThreadId: `pi_${args.threadId}` } }]
               : listEvents(() => rows)(args),
         },
-        get: async ({ threadId }: { threadId: string }) =>
-          makeThreadResponse({
+        get: async ({ threadId }: { threadId: string }) => ({
+          ...makeThreadResponse({
             id: threadId,
             title: opts.titles?.[threadId] ?? null,
             providerId: opts.providers?.[threadId] ?? "pi",
             environmentId: "env_1",
             parentThreadId: opts.parents?.[threadId] ?? null,
             lifecycleOwnerThreadId: opts.owners?.[threadId] ?? null,
+            archivedAt: opts.archived?.has(threadId) ? Date.now() : null,
             deletedAt: opts.deleted?.has(threadId) ? Date.now() : null,
             status: statuses[threadId] ?? "idle",
           }),
+          ...(opts.parentNotifications?.[threadId] ? { parentNotifications: opts.parentNotifications[threadId] } : {}),
+        }),
         stop: async () => ({ ok: true as const }),
+        send: async () => ({ ok: true as const, delivery: "sent" as const }),
         experimental_listDescendants: async ({ threadIds }: { threadIds: readonly string[] }) => ({
           threads: threadIds.map((threadId) => ({ threadId, descendantIds: opts.descendants?.[threadId] ?? [] })),
         }),
@@ -157,6 +163,7 @@ async function setup(opts: Options = {}) {
     return harness.behavior.experimental_emitHostSignal(HOST, "changed", { sessionIds: [`pi_${threadId}`], all: false });
   };
   const stops = () => harness.inspection.sdk.callsTo("threads.stop");
+  const parentNotices = () => harness.inspection.sdk.callsTo("threads.send");
   /** Records usage events for a thread of another provider and has bb say so, as it does within a second. */
   const record = (threadId: string, ...events: EventRow[]) => {
     rows.push(...events);
@@ -174,7 +181,7 @@ async function setup(opts: Options = {}) {
     });
     return release;
   };
-  return { bb, harness, post, rpc, usage, signals, alerts, logs, mtimes, statuses, spend, stops, record, rows, hostAsked: () => [...hostAsked], hostThreads: () => [...hostThreads], hold };
+  return { bb, harness, post, rpc, usage, signals, alerts, logs, mtimes, statuses, spend, stops, parentNotices, record, rows, hostAsked: () => [...hostAsked], hostThreads: () => [...hostThreads], hold };
 }
 
 describe("agent budget tools", () => {
@@ -415,6 +422,7 @@ describe("settings", () => {
       "threadBudget",
       "dailyBudget",
       "budgetAlerts",
+      "parentBudgetWarningPercent",
       "stopAtBudget",
       "flagOverBudget",
       "notifyExpensiveTurn",
@@ -431,6 +439,7 @@ describe("settings", () => {
     expect("default" in declared.threadBudget).toBe(false);
     expect("default" in declared.dailyBudget).toBe(false);
     expect(declared.budgetAlerts).toMatchObject({ default: true });
+    expect(declared.parentBudgetWarningPercent).toMatchObject({ type: "number", default: 90 });
     expect(declared.flagOverBudget).toMatchObject({ default: true });
     expect(declared.notifyExpensiveTurn).toMatchObject({ default: false });
     expect(declared.discount).toMatchObject({ type: "number", label: "Discount (%)", default: 0 });
@@ -455,6 +464,14 @@ describe("settings", () => {
     await expect(s.harness.behavior.setSettings({ threadBudget: -1 })).rejects.toThrow(/above zero/);
     await s.harness.behavior.setSettings({ threadBudget: 12.5 });
     expect((await s.usage()).policy.budget).toBe(12.5);
+  });
+
+  it("accepts only a whole percentage between 1 and 99 for the parent warning", async () => {
+    const s = await setup();
+    for (const parentBudgetWarningPercent of [0, 100, 75.5]) {
+      await expect(s.harness.behavior.setSettings({ parentBudgetWarningPercent })).rejects.toThrow(/whole percentage from 1 to 99/);
+    }
+    await s.harness.behavior.setSettings({ parentBudgetWarningPercent: 75 });
   });
 
   it("rejects a discount outside -100 to 100", async () => {
@@ -1304,15 +1321,21 @@ describe("budgets including child threads", () => {
     await s.spend(GRANDCHILD, assistant(2));
     await settle();
     expect(s.stops()).toHaveLength(2);
+    expect(s.parentNotices()).toEqual([]);
     expect(s.alerts().filter(a => a.kind === "over" && a.threadId === THREAD)).toHaveLength(1);
   });
 
-  it("checks workflow-owned workers and stops them even when the parent is idle", async () => {
+  it("stops a workflow-owned worker and notifies its idle owner when the shared cap is reached", async () => {
     const opts = family();
     const s = await setup({ ...opts, parents: {}, owners: { [CHILD]: THREAD }, descendants: {}, statuses: { [THREAD]: "idle", [CHILD]: "active" } });
     await s.rpc("setBudget", { threadId: THREAD, budget: 6, includeChildren: true });
     await s.spend(CHILD, assistant(2));
-    await vi.waitFor(() => expect(s.stops()).toEqual([[{ threadId: CHILD }]]));
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[{
+      threadId: THREAD,
+      mode: "steer-if-active",
+      input: [{ type: "text", text: `[Burn] Stopped child thread ${CHILD} because the $6 shared budget on ${THREAD} was reached.`, mentions: [] }],
+    }]]));
+    expect(s.stops()).toEqual([[{ threadId: CHILD }]]);
     expect(s.alerts().some(a => a.kind === "over" && a.threadId === THREAD)).toBe(true);
   });
 
@@ -1401,6 +1424,150 @@ describe("BB stops at budget", () => {
     const stopped = s.alerts().filter((a) => a.kind === "stopped");
     expect(stopped).toEqual([expect.objectContaining({ id: `stopped:${THREAD}:${record?.at}`, title: "Burn stopped “Big job” at its $10 budget" })]);
     expect((await s.usage()).report.stoppedAt).toBe(record?.at);
+    expect(s.parentNotices()).toEqual([]);
+  });
+
+  const child = (opts: Options = {}) => setup({
+    settings: { ...ON, budgetAlerts: false },
+    parents: { [CHILD]: THREAD },
+    owners: { [CHILD]: GRANDCHILD },
+    statuses: { [CHILD]: "active", [THREAD]: "active" },
+    ...opts,
+  });
+  async function childCrosses(s: Awaited<ReturnType<typeof setup>>) {
+    await s.post(envelope(1, costOf(9), CHILD));
+    await s.post(envelope(2, costOf(10), CHILD));
+  }
+
+  it("sends one 90% warning and one stop notice to the parent, even with budget alerts off", async () => {
+    const s = await child();
+    await s.post(envelope(1, costOf(8.9), CHILD));
+    await s.post(envelope(2, costOf(9), CHILD));
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[{
+      threadId: THREAD,
+      mode: "steer-if-active",
+      input: [{ type: "text", text: `[Burn] Child thread ${CHILD} reached 90% of its $10 budget.`, mentions: [] }],
+    }]]));
+    expect(s.stops()).toEqual([]);
+
+    await s.post(envelope(3, costOf(9.5), CHILD));
+    await s.post(envelope(4, costOf(10), CHILD));
+    await s.post(envelope(5, costOf(11), CHILD));
+    await vi.waitFor(() => expect(s.stops()).toEqual([[{ threadId: CHILD }]]));
+    await settle();
+    expect(s.parentNotices()).toHaveLength(2);
+    expect(s.parentNotices()[1]?.[0]).toMatchObject({
+      threadId: THREAD,
+      input: [{ text: `[Burn] Stopped child thread ${CHILD} because its $10 budget was reached.` }],
+    });
+  });
+
+  it("uses the current configured percentage for the early warning", async () => {
+    const s = await child();
+    await s.harness.behavior.setSettings({ parentBudgetWarningPercent: 75 });
+    await s.post(envelope(1, costOf(7), CHILD));
+    await s.post(envelope(2, costOf(7.5), CHILD));
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[expect.objectContaining({
+      threadId: THREAD,
+      input: [expect.objectContaining({ text: `[Burn] Child thread ${CHILD} reached 75% of its $10 budget.` })],
+    })]]));
+  });
+
+  it("warns at exactly 90% for a fractional dollar budget", async () => {
+    const s = await child({ settings: { threadBudget: 0.1 } });
+    await s.post(envelope(1, costOf(0.08999), CHILD));
+    await s.post(envelope(2, costOf(0.09), CHILD));
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[expect.objectContaining({
+      threadId: THREAD,
+      input: [expect.objectContaining({ text: `[Burn] Child thread ${CHILD} reached 90% of its $0.10 budget.` })],
+    })]]));
+  });
+
+  it("delivers the warning before the stop notice without waiting to stop the child", async () => {
+    const s = await child();
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    s.harness.inspection.sdk.stub("threads.send", async () => {
+      await held;
+      return { ok: true as const, delivery: "sent" as const };
+    });
+    try {
+      await s.post(envelope(1, costOf(8), CHILD));
+      await s.post(envelope(2, costOf(9), CHILD));
+      await vi.waitFor(() => expect(s.parentNotices()).toHaveLength(1));
+      const before = s.signals().length;
+      await s.post(envelope(3, costOf(10), CHILD));
+      await vi.waitFor(() => expect(s.alerts().map(a => a.kind)).toEqual(["stopped"]));
+      await vi.waitFor(() => expect(s.signals().length).toBeGreaterThan(before + 1));
+      expect(s.parentNotices()).toHaveLength(1);
+    } finally {
+      release();
+    }
+    await vi.waitFor(() => expect(s.parentNotices()).toHaveLength(2));
+  });
+
+  it("only reports the limit when a call crosses both thresholds and stopping is off", async () => {
+    const s = await child({ settings: { threadBudget: 10 } });
+    await s.post(envelope(1, costOf(8), CHILD));
+    await s.post(envelope(2, costOf(11), CHILD));
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[{
+      threadId: THREAD,
+      mode: "steer-if-active",
+      input: [{ type: "text", text: `[Burn] Child thread ${CHILD} reached its $10 budget.`, mentions: [] }],
+    }]]));
+    expect(s.stops()).toEqual([]);
+  });
+
+  it("notifies the immediate parent once when a child stops, even with budget alerts off", async () => {
+    const s = await child({ parentNotifications: { [CHILD]: "stuck" } });
+    await childCrosses(s);
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[{
+      threadId: THREAD,
+      mode: "steer-if-active",
+      input: [{ type: "text", text: `[Burn] Stopped child thread ${CHILD} because its $10 budget was reached.`, mentions: [] }],
+    }]]));
+    await s.post(envelope(3, costOf(11), CHILD));
+    await settle();
+    expect(s.stops()).toEqual([[{ threadId: CHILD }]]);
+    expect(s.parentNotices()).toHaveLength(1);
+    expect(s.alerts().map(a => a.kind)).toEqual(["stopped"]);
+  });
+
+  it.each<Options>([
+    { parentNotifications: { [CHILD]: "off" } },
+    { archived: new Set([THREAD]) },
+    { deleted: new Set([THREAD]) },
+  ])("stops the child without sending to an opted-out or unavailable parent (%j)", async opts => {
+    const s = await child(opts);
+    await childCrosses(s);
+    await vi.waitFor(() => expect(s.alerts().map(a => a.kind)).toEqual(["stopped"]));
+    await settle();
+    expect(s.parentNotices()).toEqual([]);
+  });
+
+  it("reports only the threshold crossing when BB rejects the stop", async () => {
+    const s = await child({ settings: ON });
+    s.harness.inspection.sdk.stub("threads.stop", async () => { throw new Error("stop rejected"); });
+    await childCrosses(s);
+    await vi.waitFor(() => expect(s.parentNotices()).toEqual([[{
+      threadId: THREAD,
+      mode: "steer-if-active",
+      input: [{ type: "text", text: `[Burn] Child thread ${CHILD} reached its $10 budget.`, mentions: [] }],
+    }]]));
+    expect(s.stops()).toEqual([[{ threadId: CHILD }]]);
+    expect(s.alerts().map(a => a.kind)).toEqual(["over"]);
+  });
+
+  it("keeps the stop and its alert if the parent notice fails", async () => {
+    const s = await child({ settings: ON });
+    s.harness.inspection.sdk.stub("threads.send", async () => { throw new Error("notice rejected"); });
+    await childCrosses(s);
+    await vi.waitFor(() => expect(s.harness.inspection.logEntries).toContainEqual(expect.objectContaining({
+      level: "warn", message: expect.stringContaining("notice rejected"),
+    })));
+    expect(s.stops()).toEqual([[{ threadId: CHILD }]]);
+    expect(s.alerts().map(a => a.kind)).toEqual(["stopped", "over"]);
+    expect(await s.bb.storage.kv.get(`stopped:${CHILD}`)).toEqual({ at: expect.any(Number) });
   });
 
   it("never stops on the first sighting, even of a thread already over its budget", async () => {

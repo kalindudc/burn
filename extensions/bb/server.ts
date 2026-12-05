@@ -2,7 +2,7 @@ import type { BbPluginApi, PluginAgentToolResult, PluginSettingDescriptors } fro
 import { z } from "zod";
 import { budgetState, EXPENSIVE_MIN_USD, EXPENSIVE_MULTIPLE, shouldStop } from "../../src/budget.js";
 import { applyDiscounts, DISCOUNT_MAX, DISCOUNT_MIN, NO_DISCOUNTS, sameDiscounts } from "../../src/discounts.js";
-import { formatUsd, usageLabel } from "../../src/format.js";
+import { formatBudget, formatUsd, usageLabel } from "../../src/format.js";
 import { parsePriceOverrides, type PriceOverrides } from "../../src/prices.js";
 import { buildReport, type UsageReport } from "../../src/report.js";
 import type { UsageReply } from "../../src/wire.js";
@@ -56,6 +56,7 @@ const budgetSetting = z
 
 const PERCENT = "Enter a percentage from -100 to 100, or 0 for list price.";
 const discountSetting = z.number().min(DISCOUNT_MIN, PERCENT).max(DISCOUNT_MAX, PERCENT);
+const WARNING_PERCENT = "Enter a whole percentage from 1 to 99.";
 
 export const SETTINGS = {
   chip: {
@@ -91,6 +92,13 @@ export const SETTINGS = {
     label: "Budget alerts",
     description: "Notifies you when a thread reaches 80% and 100% of its budget, once each.",
     default: true,
+  },
+  parentBudgetWarningPercent: {
+    type: "number",
+    label: "Parent budget warning (%)",
+    description: "Messages a parent thread when its child reaches this percentage of its budget. The parent also hears when the child reaches 100%.",
+    default: 90,
+    experimental_schema: z.number().int(WARNING_PERCENT).min(1, WARNING_PERCENT).max(99, WARNING_PERCENT),
   },
   stopAtBudget: {
     type: "boolean",
@@ -221,6 +229,10 @@ const EMPTY = buildReport([], null);
 
 /** A report a POST just stored, used in place of the latest when looking at that POST. */
 type Pinned = { threadId: string; stored: Stored };
+type ParentBudgetNotice = { budget: number; budgetThreadId: string } & (
+  | { kind: "warning"; percent: number }
+  | { kind: "reached" | "stopped" }
+);
 type BudgetRecord = { budget: OwnBudget; includeChildren: boolean };
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
@@ -260,6 +272,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // Assigned once the read handlers exist: a figure that changed must not be answered from a pass that started before it.
   let readsChanged: (threadIds?: readonly string[]) => void = () => undefined;
   let observing: Promise<void> = Promise.resolve();
+  let notifying: Promise<void> = Promise.resolve();
   let familyGeneration = 0;
   type DelegationQuote = { ids: Set<string>; stale: boolean };
   const delegationQuotes = new Set<DelegationQuote>();
@@ -536,35 +549,35 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
 
   /** Publishes the toasts a change in a thread's figures earns. */
-  async function announce(threadId: string, prev: UsageReport, next: UsageReport, values: Values, family = false): Promise<void> {
-    const effective = await budgetOf(threadId, next, values);
-    const budget = !family && effective?.includeChildren ? null : effective?.amount ?? null;
+  async function announce(threadId: string, prev: UsageReport, next: UsageReport, values: Values, budget: number | null, family = false): Promise<void> {
     const events = alertEvents(prev, next, { budget, budgetAlerts: values.budgetAlerts, notifyExpensiveTurn: !family && values.notifyExpensiveTurn });
     if (events.length === 0) return;
     const title = (await titleOf(threadId)) ?? UNTITLED;
     for (const event of events) bb.realtime.publish(ALERT_CHANNEL, alertFor(event, threadId, title, Date.now(), family));
   }
 
-  async function stopAtBudget(threadId: string, prev: UsageReport, next: UsageReport, values: Values, stopped: Set<string>): Promise<void> {
-    if (!values.stopAtBudget || !next.running) return;
-    const cap = await budgetOf(threadId, next, values);
-    // A legacy Pi-only cap is display data, not a budget set in BB.
-    if (!cap || cap.source === "pi" || cap.includeChildren) return;
-    if (!shouldStop({ ...values, budget: cap.amount }, prev.cost.total, next.cost.total)) return;
-    // A harness that reports a turn as it ends has nothing left to stop.
-    if (!(await source.harnessOf(threadId))?.perCall) return;
-    await stopThread(threadId, cap.amount, stopped);
+  function recordBudgetCrossing(threadId: string, budget: number, percent: number, prev: UsageReport, next: UsageReport, notices: Map<string, ParentBudgetNotice>): void {
+    if (notices.get(threadId)?.kind === "stopped") return;
+    const before = prev.cost.total;
+    const after = next.cost.total;
+    // Decimal rounding can put the computed threshold just above the spend at that exact percentage.
+    const warning = budget * (percent / 100 - Number.EPSILON);
+    if (before < budget && after >= budget) {
+      notices.set(threadId, { kind: "reached", budget, budgetThreadId: threadId });
+    } else if (before < warning && after >= warning) {
+      notices.set(threadId, { kind: "warning", percent, budget, budgetThreadId: threadId });
+    }
   }
 
-  async function stopThread(threadId: string, budget: number | null, stopped: Set<string>): Promise<void> {
-    if (stopped.has(threadId)) return;
+  async function stopThread(threadId: string, budget: number, budgetThreadId: string, notices: Map<string, ParentBudgetNotice>): Promise<void> {
+    if (notices.get(threadId)?.kind === "stopped") return;
     try {
       await bb.sdk.threads.stop({ threadId });
     } catch (err) {
       bb.log.warn(`stopping ${threadId} at its budget failed: ${message(err)}`);
       return;
     }
-    stopped.add(threadId);
+    notices.set(threadId, { kind: "stopped", budget, budgetThreadId });
     const at = Date.now();
     remember(stops, threadId, at);
     const held = observed.get(threadId);
@@ -579,6 +592,33 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     bb.realtime.publish(ALERT_CHANNEL, alertFor({ kind: "stopped", stoppedAt: at, budget }, threadId, title, at));
   }
 
+  async function notifyParent(threadId: string, notice: ParentBudgetNotice, notices: ReadonlyMap<string, ParentBudgetNotice>): Promise<void> {
+    const { kind, budget, budgetThreadId } = notice;
+    if (disposed) return;
+    try {
+      const child = await bb.sdk.threads.get({ threadId });
+      // Older BB versions don't expose the child's notification preference.
+      if (child.deletedAt !== null || ("parentNotifications" in child && child.parentNotifications === "off")) return;
+      const parentId = child.parentThreadId ?? child.lifecycleOwnerThreadId;
+      // Sending a notice can start a turn, which would undo the parent's stop.
+      if (!parentId || notices.get(parentId)?.kind === "stopped") return;
+      const parent = await bb.sdk.threads.get({ threadId: parentId });
+      if (disposed || parent.deletedAt !== null || parent.archivedAt !== null || parent.status === "stopping") return;
+      const amount = formatBudget(budget);
+      const cap = budgetThreadId === threadId ? `its ${amount} budget` : `the ${amount} shared budget on ${budgetThreadId}`;
+      const text = kind === "stopped"
+        ? `[Burn] Stopped child thread ${threadId} because ${cap} was reached.`
+        : `[Burn] Child thread ${threadId} reached ${notice.kind === "warning" ? `${notice.percent}% of ` : ""}${cap}.`;
+      await bb.sdk.threads.send({
+        threadId: parentId,
+        mode: "steer-if-active",
+        input: [{ type: "text", text, mentions: [] }],
+      });
+    } catch (err) {
+      if (!disposed) bb.log.warn(`notifying the parent of ${threadId}'s budget ${kind} failed: ${message(err)}`);
+    }
+  }
+
   async function look(threadIds: readonly string[], pinned?: Pinned): Promise<void> {
     // observed keeps list prices, so both figures get the same discounts and a changed setting is never spend.
     const [affected, values] = await Promise.all([ancestorsOf(threadIds), settings.get()]);
@@ -586,7 +626,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     const descendants = shared.length ? await descendantsOf(shared, true) : new Map<string, string[]>();
     const resolved = await resolveMany([...threadIds, ...shared, ...[...descendants.values()].flat()], pinned, "list", shared.length > 0);
     const discounts = discountsOf(values);
-    const stopped = new Set<string>();
+    const notices = new Map<string, ParentBudgetNotice>();
     for (const threadId of threadIds) {
       const atList = resolved.get(threadId)?.report;
       if (!atList) continue;
@@ -597,8 +637,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (seen !== null && prev !== null && (atList.cost.total < seen.cost.total || next.cost.total < prev.cost.total)) continue;
       remember(observed, threadId, atList);
       if (prev === null) continue;
-      await stopAtBudget(threadId, prev, next, values, stopped);
-      await announce(threadId, prev, next, values);
+      const cap = await budgetOf(threadId, next, values);
+      // A legacy Pi-only cap is display data, not a budget set in BB.
+      if (cap && cap.source !== "pi" && !cap.includeChildren) {
+        recordBudgetCrossing(threadId, cap.amount, values.parentBudgetWarningPercent, prev, next, notices);
+        // A harness that reports a turn as it ends has nothing left to stop.
+        if (next.running && shouldStop({ ...values, budget: cap.amount }, prev.cost.total, next.cost.total) && (await source.harnessOf(threadId))?.perCall) {
+          await stopThread(threadId, cap.amount, threadId, notices);
+        }
+      }
+      await announce(threadId, prev, next, values, cap?.includeChildren ? null : cap?.amount ?? null);
     }
     for (const threadId of shared) {
       const ids = [threadId, ...(descendants.get(threadId) ?? [])];
@@ -610,14 +658,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       remember(observedFamilies, threadId, atList);
       if (prev === null) continue;
       const budget = (await budgetOf(threadId, null, values))?.amount ?? null;
-      if (shouldStop({ budget, stopAtBudget: values.stopAtBudget, notifyExpensiveTurn: false }, prev.cost.total, next.cost.total)) {
-        for (const id of ids) {
-          if (await source.running(id) && (await source.harnessOf(id))?.perCall) await stopThread(id, budget, stopped);
+      if (budget !== null) {
+        recordBudgetCrossing(threadId, budget, values.parentBudgetWarningPercent, prev, next, notices);
+        if (shouldStop({ ...values, budget }, prev.cost.total, next.cost.total)) {
+          for (const id of ids) {
+            if (await source.running(id) && (await source.harnessOf(id))?.perCall) await stopThread(id, budget, threadId, notices);
+          }
         }
       }
-      await announce(threadId, prev, next, values, true);
+      await announce(threadId, prev, next, values, budget, true);
     }
     checkDailySoon();
+    if (!disposed && notices.size > 0) {
+      // Deliver in observation order without making stop enforcement wait for a send.
+      notifying = notifying.then(() => eachLimit([...notices], 32, ([id, notice]) => notifyParent(id, notice, notices)));
+    }
   }
 
   function budgetReport(resolved: Map<string, Resolved>, ids: readonly string[]): UsageReport {

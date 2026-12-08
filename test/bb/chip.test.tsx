@@ -2,7 +2,8 @@
 import { loadPluginApp, type RenderedSlot, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { act, fireEvent, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chipView, STALE_MS } from "../../extensions/bb/chip.js";
+import { BurnHeaderAction, chipView, loadingView, STALE_MS } from "../../extensions/bb/chip.js";
+import { chipBasis, LAST_CHIP_KEY, readLastChip, saveLastChip } from "../../extensions/bb/last-chip.js";
 import type { rpcContract, UsageAnswer } from "../../extensions/bb/contract.js";
 import { READ_TIMEOUT_MS, WORKING_REFETCH_MS } from "../../extensions/bb/usage.js";
 import { buildReport } from "../../src/report.js";
@@ -17,6 +18,7 @@ const slots: RenderedSlot[] = [];
 beforeEach(() => vi.clearAllMocks());
 afterEach(() => {
   for (const slot of slots.splice(0)) slot.lifecycle.unmount();
+  localStorage.clear();
   resetVisibility();
   document.body.removeAttribute("data-split-pane-id");
   for (const footer of document.querySelectorAll("[data-follow-up-composer-footer]")) footer.remove();
@@ -160,6 +162,19 @@ describe("chipView", () => {
     expect(view(answer()).title).not.toContain("Estimated");
   });
 
+  it("shows the figure it last showed while loading, or a dash that is not a wait, and keeps the figure after a failed read", () => {
+    const last = { tone: "near" as const, value: "$4.82", unit: null, budget: "/ $6", progress: 0.8, tokenOnly: false, basis: chipBasis({}), at: now - 3 * 60_000 };
+    expect(loadingView(null, { now })).toMatchObject({ tone: "loading", value: "—", loading: true, label: "Thread cost: loading. Click for details." });
+    expect(loadingView(null, { now }).title).not.toMatch(/first model call/);
+    const shown = loadingView(last, { now });
+    expect(shown).toMatchObject({ tone: "near", value: "$4.82", suffix: { kind: "budget", text: "/ $6" }, progress: 0.8, loading: true, running: false });
+    expect(shown.label).toBe("Thread cost $4.82 when last seen, updating. Click for the breakdown.");
+    expect(shown.title).toMatch(/when last seen here .*; updating\.$/);
+    const failed = loadingView(last, { now, failed: "bb is busy" });
+    expect(failed).toMatchObject({ value: "$4.82", loading: false, stale: true });
+    expect(failed.title).toMatch(/Burn could not update it: bb is busy$/);
+  });
+
   it("shows tokens when the provider reports no cost", () => {
     const free = sampleReport({ cost: costOf(0), tokens: { input: 1_000_000, output: 200_000, cacheRead: 0, cacheWrite: 0, reasoning: 0 } });
     expect(view(answer({ report: free, budget: { amount: 1, source: "setting" } }), { fresh: true })).toMatchObject({
@@ -229,6 +244,89 @@ describe("Burn chip", () => {
     expect((await chipButton(quiet)).textContent).toBe("$6.00");
   });
 
+  it("pulses a dash while the first read is under way, then keeps the figure and shows it at once next time", async () => {
+    let answerNow: (value: UsageAnswer) => void = () => undefined;
+    let total = 4.82;
+    const server = backend(undefined, {
+      usage: () => new Promise<UsageAnswer>((resolve) => {
+        answerNow = resolve;
+      }),
+    });
+    const first = await renderChip(server);
+    const loading = await first.findByRole("button", { name: "Thread cost: loading. Click for details." });
+    expect(loading.textContent).toBe("—");
+    expect(loading.hasAttribute("data-loading")).toBe(true);
+    expect(loading.getAttribute("aria-busy")).toBe("true");
+    expect(loading.className).not.toContain("border-dashed");
+    await act(async () => answerNow(answer({ report: sampleReport({ cost: costOf(total) }) })));
+    const shown = await chipButton(first);
+    expect(shown.textContent).toBe("$4.82");
+    expect(shown.hasAttribute("data-loading")).toBe(false);
+    await vi.waitFor(() => expect(readLastChip(THREAD, chipBasis({}))).toMatchObject({ value: "$4.82", tone: "default" }));
+    first.lifecycle.unmount();
+
+    const again = await renderChip(server);
+    const remembered = await again.findByRole("button", { name: /^Thread cost \$4\.82 when last seen, updating/ });
+    expect(remembered.textContent).toBe("$4.82");
+    expect(remembered.hasAttribute("data-loading")).toBe(true);
+    total = 5.13;
+    await act(async () => answerNow(answer({ report: sampleReport({ cost: costOf(total) }) })));
+    const updated = await chipButton(again);
+    expect(updated.textContent).toBe("$5.13");
+    expect(updated.hasAttribute("data-loading")).toBe(false);
+    await vi.waitFor(() => expect(readLastChip(THREAD, chipBasis({}))?.value).toBe("$5.13"));
+  });
+
+  it("says it is loading in the card, not that the thread waits for its first call", async () => {
+    const slot = await renderChip(backend(undefined, { usage: () => new Promise<never>(() => undefined) }));
+    fireEvent.click(await slot.findByRole("button", { name: /loading/ }));
+    const card = within(await slot.findByRole("dialog"));
+    expect(card.getByTestId("loading").textContent).toContain("Loading the thread's cost");
+    expect(card.queryByTestId("waiting")).toBeNull();
+  });
+
+  it("keeps the last figure, still, when the first read fails, and the dash when there is none", async () => {
+    const failing = backend(undefined, { usage: () => Promise.reject(new Error("bb is busy")) });
+    const none = await renderChip(failing);
+    await none.findByRole("button", { name: /Thread cost unavailable/ });
+    saveLastChip(THREAD, { tone: "over", value: "$9.10", unit: null, budget: "/ $5", progress: 1, tokenOnly: false, basis: chipBasis({}), at: Date.now() - 60_000 });
+    const kept = await renderChip(failing);
+    const pill = await kept.findByRole("button", { name: /^Thread cost \$9\.10 when last seen; Burn could not update it/ });
+    expect(pill.textContent).toBe("$9.10/ $5");
+    expect(pill.dataset.tone).toBe("over");
+    expect(pill.hasAttribute("data-loading")).toBe(false);
+    expect(pill.getAttribute("title")).toContain("Burn could not update it: bb is busy");
+    fireEvent.click(pill);
+    expect((await kept.findByRole("alert")).textContent).toContain("bb is busy");
+  });
+
+  it("refetches after a budget change and only caches the figure calculated under that budget", async () => {
+    const settings = { threadBudget: 5 };
+    const pending: Array<(value: UsageAnswer) => void> = [];
+    const server = backend(undefined, {
+      usage: () => new Promise<UsageAnswer>((resolve) => pending.push(resolve)),
+    });
+    const slot = await renderChip(server, settings);
+    await act(async () => pending[0]!(answer({ budget: { amount: 5, source: "setting" } })));
+    expect(readLastChip(THREAD, chipBasis(settings))?.budget).toBe("/ $5");
+
+    settings.threadBudget = 6;
+    slot.lifecycle.rerender(<BurnHeaderAction threadId={THREAD} projectId="proj_1" isCompactViewport={false} />);
+    expect(pending).toHaveLength(2);
+    expect(readLastChip(THREAD, chipBasis(settings))).toBeNull();
+    await act(async () => pending[1]!(answer({ budget: { amount: 6, source: "setting" } })));
+    expect(readLastChip(THREAD, chipBasis(settings))?.budget).toBe("/ $6");
+  });
+
+  it("shows no figure kept under other prices or budget, and forgets one for a thread with no usage", async () => {
+    saveLastChip(THREAD, { tone: "default", value: "$4.82", unit: null, budget: null, progress: null, tokenOnly: false, basis: chipBasis({}), at: Date.now() });
+    const repriced = await renderChip(backend(undefined, { usage: () => new Promise<never>(() => undefined) }), { discount: 20 });
+    expect((await repriced.findByRole("button", { name: /loading/ })).textContent).toBe("—");
+    const empty = await renderChip(backend(() => answer({ report: null, reportedAt: null })));
+    await empty.findByRole("button", { name: /waiting for the first model call/ });
+    await vi.waitFor(() => expect(localStorage.getItem(LAST_CHIP_KEY)).toBe("{}"));
+  });
+
   it("is hidden only when the setting is off", async () => {
     const off = await renderChip(backend(), { chip: false });
     await settle();
@@ -277,7 +375,7 @@ describe("Burn chip", () => {
         usage: () => (++calls === 1 ? new Promise<never>(() => undefined) : answer()),
       });
       const slot = await renderChip(server);
-      await slot.findByRole("button", { name: /waiting for the first model call/ });
+      await slot.findByRole("button", { name: /Thread cost: loading/ });
       await slot.behavior.emitRealtime("usage", { threadId: THREAD });
       expect(server.callsTo("usage")).toHaveLength(1);
       await act(async () => {
@@ -297,7 +395,7 @@ describe("Burn chip", () => {
       const hang = () => new Promise<UsageAnswer>((resolve) => void late.push(resolve));
 
       const alone = await renderChip(backend(undefined, { usage: hang }));
-      await alone.findByRole("button", { name: /waiting for the first model call/ });
+      await alone.findByRole("button", { name: /Thread cost: loading/ });
       await act(async () => {
         vi.advanceTimersByTime(READ_TIMEOUT_MS);
       });
@@ -308,7 +406,7 @@ describe("Burn chip", () => {
       const newer = answer({ report: sampleReport({ cost: costOf(9.5) }) });
       const server = backend(undefined, { usage: () => (++calls === 1 ? hang() : newer) });
       const slot = await renderChip(server);
-      await slot.findByRole("button", { name: /waiting for the first model call/ });
+      await slot.findByRole("button", { name: /Thread cost \$4\.82 when last seen, updating/ });
       await slot.behavior.emitRealtime("usage", { threadId: THREAD });
       await act(async () => {
         vi.advanceTimersByTime(READ_TIMEOUT_MS);
@@ -450,7 +548,7 @@ describe("where the chip shows", () => {
       threadPane();
       const group = composerFooter();
       const slot = await renderChip(backend(), {}, { isCompactViewport });
-      const pill = await slot.findByRole("button", { name: /Thread cost/ });
+      const pill = await slot.findByRole("button", { name: /Thread cost \$4\.82/ });
       expect(pill.dataset.placement).toBe("footer");
       expect(pill.textContent).toBe("$4.82");
       expect(pill.closest("[data-burn-chip]")?.parentElement).toBe(group);

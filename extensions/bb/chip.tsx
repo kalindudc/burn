@@ -1,5 +1,5 @@
 import { type PluginThreadHeaderActionProps, useBbNavigate, useSettings } from "@get-bb/plugin-sdk/app";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { budgetFraction, budgetState } from "../../src/budget.js";
 import { formatAgo, formatAmount, formatBudget, formatCost, formatDelta, formatTokens, isTokenOnly } from "../../src/format.js";
@@ -8,6 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "./components/ui/popover
 import type { UsageAnswer } from "./contract.js";
 import { useFooterMount } from "./footer.js";
 import { FlameIcon } from "./icon.js";
+import { chipBasis, forgetLastChip, type LastChip, readLastChip, saveLastChip } from "./last-chip.js";
 import { cn } from "./lib/utils.js";
 import { openPanelIn, registerPanelOpener } from "./panel-requests.js";
 import { readPrefs } from "./prefs.js";
@@ -19,7 +20,7 @@ export const STALE_MS = 5 * 60_000;
 const FRESH_MS = 6000;
 const FADE_MS = 600;
 
-export type ChipTone = "default" | "near" | "over" | "waiting";
+export type ChipTone = "default" | "near" | "over" | "waiting" | "loading";
 
 export interface ChipView {
   tone: ChipTone;
@@ -36,6 +37,11 @@ export interface ChipView {
    */
   stale: boolean;
   tokenOnly: boolean;
+  /**
+   * The first read for the thread is under way. The chip shows the figure it last showed here, if any,
+   * and pulses softly until the answer replaces it.
+   */
+  loading: boolean;
   label: string;
   title: string;
 }
@@ -57,6 +63,7 @@ export function chipView(answer: UsageAnswer | null, opts: { now: number; fresh:
       running: false,
       stale: false,
       tokenOnly: false,
+      loading: false,
       label: "Thread cost: Burn cannot find this thread's session log. Click for details.",
       title: `Burn cannot find this thread's pi session log, though the thread has finished a turn.${where} Click for details.`,
     };
@@ -71,6 +78,7 @@ export function chipView(answer: UsageAnswer | null, opts: { now: number; fresh:
       running: false,
       stale: false,
       tokenOnly: false,
+      loading: false,
       label: "Thread cost: waiting for the first model call. Click for details.",
       title: WAITING_TITLE,
     };
@@ -104,8 +112,66 @@ export function chipView(answer: UsageAnswer | null, opts: { now: number; fresh:
     running,
     stale,
     tokenOnly,
+    loading: false,
     label: `Thread cost ${total}${budgetNote}. Click for the breakdown.`,
     title: `Thread cost ${total}${budgetNote}${running ? ", the thread is working" : ""}.${quiet} Click for the breakdown.${estimate}`,
+  };
+}
+
+/**
+ * What the chip shows before the thread's first answer: the figure it last showed here, or a dash.
+ * Both pulse while the read is under way; after a failed read the last figure stays, still and marked as such.
+ */
+export function loadingView(last: LastChip | null, opts: { now: number; failed?: string | null }): ChipView {
+  const failed = opts.failed ?? null;
+  if (last === null) {
+    return {
+      tone: "loading",
+      value: "—",
+      unit: null,
+      suffix: null,
+      progress: null,
+      running: false,
+      stale: false,
+      tokenOnly: false,
+      loading: failed === null,
+      label: failed === null ? "Thread cost: loading. Click for details." : "Thread cost unavailable. Click for details.",
+      title: failed === null ? "Loading the thread's cost." : `Burn could not load the figures: ${failed}`,
+    };
+  }
+  const total = `${last.value}${last.tokenOnly ? " tok" : ""}`;
+  const seen = formatAgo(last.at, opts.now);
+  return {
+    tone: last.tone,
+    value: last.value,
+    unit: last.unit,
+    suffix: last.budget !== null && last.tone !== "default" ? { kind: "budget", text: last.budget } : null,
+    progress: last.tone === "default" ? null : last.progress,
+    running: false,
+    stale: failed !== null,
+    tokenOnly: last.tokenOnly,
+    loading: failed === null,
+    label: failed === null
+      ? `Thread cost ${total} when last seen, updating. Click for the breakdown.`
+      : `Thread cost ${total} when last seen; Burn could not update it. Click for details.`,
+    title: failed === null
+      ? `Thread cost ${total} when last seen here ${seen}; updating.`
+      : `Thread cost ${total} when last seen here ${seen}. Burn could not update it: ${failed}`,
+  };
+}
+
+/** The chip's face to keep for the next time the thread is opened, or null for one with no figure yet. */
+export function lastChipOf(view: ChipView, basis: string, now: number): LastChip | null {
+  if (view.loading || view.tone === "waiting" || view.tone === "loading") return null;
+  return {
+    tone: view.tone,
+    value: view.value,
+    unit: view.unit,
+    budget: view.suffix?.kind === "budget" ? view.suffix.text : null,
+    progress: view.progress,
+    tokenOnly: view.tokenOnly,
+    basis,
+    at: now,
   };
 }
 
@@ -133,6 +199,7 @@ const TONES: Record<ChipTone, { chip: string; flame: string }> = {
   near: { chip: "bg-warning/15 text-warning-text", flame: "text-warning" },
   over: { chip: "bg-destructive/15 text-destructive-text", flame: "text-destructive" },
   waiting: { chip: "border-dashed border-border bg-transparent text-muted-foreground", flame: "text-muted-foreground" },
+  loading: { chip: "bg-state-hover text-muted-foreground", flame: "text-muted-foreground" },
 };
 
 /** "compact" is the flame alone, for a phone's header, where the full chip leaves no room for the title. */
@@ -173,14 +240,29 @@ function ChipFace({ view, fresh, placement }: { view: ChipView; fresh: "in" | "o
   );
 }
 
-function BurnChip({ threadId, answer, placement }: { threadId: string; answer: UsageAnswer | null; placement: Placement }) {
-  const prefs = readPrefs(useSettings().values);
+function BurnChip({ threadId, answer, error, placement, basis }: { basis: string; threadId: string; answer: UsageAnswer | null; error: string | null; placement: Placement }) {
+  const settings = useSettings().values;
+  const prefs = readPrefs(settings);
   const navigate = useBbNavigate();
   const now = useNow(30_000);
   const fresh = useFreshness(answer?.report ? answer.report.cost.total + (answer.family.total ?? 0) : null);
   const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const view = chipView(answer, { now, fresh: fresh !== null, chipShows: prefs.chipShows });
+  const answered = answer !== null;
+  // Read once per thread and settings, before the first paint, so a thread opened again never flashes a dash.
+  const last = useMemo(() => (answered ? null : readLastChip(threadId, basis)), [threadId, basis, answered]);
+  // Before the first answer: the last figure (or a dash) while loading; after a failed read, the last figure if there is one.
+  const view = answer === null
+    ? loadingView(last, { now, failed: error })
+    : chipView(answer, { now, fresh: fresh !== null, chipShows: prefs.chipShows });
+  const kept = answer === null ? null : lastChipOf(view, basis, Date.now());
+  const keptKey = kept === null ? null : JSON.stringify([kept.tone, kept.value, kept.unit, kept.budget, kept.progress, kept.tokenOnly, kept.basis]);
+  const noUsage = answer !== null && answer.report === null;
+  // `kept` is rebuilt every render; keptKey says when what it holds changed.
+  useEffect(() => {
+    if (kept !== null) saveLastChip(threadId, kept);
+    else if (noUsage) forgetLastChip(threadId);
+  }, [threadId, keptKey, noUsage]);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -190,6 +272,8 @@ function BurnChip({ threadId, answer, placement }: { threadId: string; answer: U
           data-placement={placement}
           data-tone={view.tone}
           data-running={view.running ? "" : undefined}
+          data-loading={view.loading ? "" : undefined}
+          aria-busy={view.loading || undefined}
           aria-label={view.label}
           title={view.title}
           className={cn(
@@ -218,6 +302,8 @@ function BurnChip({ threadId, answer, placement }: { threadId: string; answer: U
       >
         <BurnCard
           answer={answer}
+          loading={answer === null && error === null}
+          error={error}
           threadId={threadId}
           defaultBudget={prefs.threadBudget}
           discounted={prefs.discounted}
@@ -240,14 +326,16 @@ function BurnChip({ threadId, answer, placement }: { threadId: string; answer: U
  * there the header gets the flame alone. It stays mounted either way, so the chip moves to the row once it appears.
  */
 export function BurnHeaderAction({ threadId, isCompactViewport }: PluginThreadHeaderActionProps): ReactNode {
-  const prefs = readPrefs(useSettings().values);
+  const settings = useSettings().values;
+  const prefs = readPrefs(settings);
+  const basis = chipBasis(settings);
   const navigate = useBbNavigate();
-  const { answer } = useUsage(threadId, { withChildren: true });
+  const { answer, error } = useUsage(threadId, { withChildren: true, basis });
   const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
   const mount = useFooterMount(prefs.chip ? anchor : null);
   useEffect(() => registerPanelOpener(threadId, (params) => openPanelIn(navigate, params)), [threadId, navigate]);
   const placement: Placement = mount !== null ? "footer" : isCompactViewport ? "compact" : "header";
-  const chip = prefs.chip ? <BurnChip threadId={threadId} answer={answer} placement={placement} /> : null;
+  const chip = prefs.chip ? <BurnChip basis={basis} threadId={threadId} answer={answer} error={error} placement={placement} /> : null;
   return (
     <span ref={setAnchor} className={prefs.chip && mount === null ? "inline-flex items-center" : "hidden"}>
       {chip !== null && mount !== null ? createPortal(chip, mount) : chip}

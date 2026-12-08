@@ -45,6 +45,16 @@ export function WaitingNotice(): ReactNode {
   );
 }
 
+/** The card opened before the thread's first answer, which may well be a figure rather than a wait. */
+export function LoadingNotice(): ReactNode {
+  return (
+    <div className="flex flex-col gap-1 text-xs" data-testid="loading">
+      <div className="font-semibold">Loading the thread's cost</div>
+      <p className="text-muted-foreground">Burn is reading this thread's usage. The breakdown shows here once it has the figures.</p>
+    </div>
+  );
+}
+
 /** A pi thread that finished a turn, but whose session log is not in any folder its machine searched. */
 export function MissingLogNotice({ searched }: { searched: readonly string[] }): ReactNode {
   return (
@@ -277,10 +287,13 @@ export interface BurnCardProps {
   now: number;
   onOpenDetails: () => void;
   onCopy: () => Promise<boolean>;
+  /** The thread's first read is still under way, so a missing answer is no sign of a wait. */
+  loading?: boolean;
+  error?: string | null;
 }
 
 /** The chip's popover: what the thread cost, against its budget, where it went and on which models. */
-export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onOpenDetails, onCopy }: BurnCardProps): ReactNode {
+export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onOpenDetails, onCopy, loading = false, error = null }: BurnCardProps): ReactNode {
   const [editing, setEditing] = useState(false);
   const [copied, copy] = useCopied();
   const report = answer?.report ?? null;
@@ -304,7 +317,7 @@ export function BurnCard({ answer, threadId, defaultBudget, discounted, now, onO
       </div>
       {report === null ? (
         <div className="px-3 py-2.5">
-          {answer?.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : <WaitingNotice />}
+          {answer === null && error !== null ? <p role="alert">Could not load the figures: {error}</p> : answer?.missingLog ? <MissingLogNotice searched={answer.missingLog.searched} /> : answer === null && loading ? <LoadingNotice /> : <WaitingNotice />}
         </div>
       ) : (
         <>

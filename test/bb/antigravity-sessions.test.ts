@@ -335,9 +335,11 @@ describe("Antigravity Provider +, profiles and forks", () => {
     s.writeSession(parent, [userInput("Hi"), planner({ model: "gemini-4-neon-high" })]);
     const acp = await s.reader.reportOf([parent], "UTC");
     expect(acp?.report.byModel).toMatchObject([{ key: "acp-antigravity/gemini-4-neon-high" }]);
+    const registry = await s.reader.reportOf([parent], "UTC", { provider: "acp-antigravity-acp" });
+    expect(registry?.report.byModel).toMatchObject([{ key: "acp-antigravity-acp/gemini-4-neon-high" }]);
     const plus = await s.reader.reportOf([parent], "UTC", { provider: "antigravity-plus" });
     expect(plus?.report.byModel).toMatchObject([{ key: "antigravity-plus/gemini-4-neon-high" }]);
-    for (const providerId of ["acp-antigravity", "antigravity-plus"]) expect(harnessOf(providerId).reader).toBe("antigravity-log");
+    for (const providerId of ["acp-antigravity", "acp-antigravity-acp", "antigravity-plus"]) expect(harnessOf(providerId).reader).toBe("antigravity-log");
     expect(harnessName("antigravity-plus")).not.toBe(harnessName("acp-antigravity"));
   });
 

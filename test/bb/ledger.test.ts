@@ -26,6 +26,8 @@ describe("harnessOf", () => {
     expect(harnessOf("claude-code")).toEqual({ reader: "claude-log", prices: ANTHROPIC_PRICES, cacheInInput: false, perCall: false });
     expect(harnessOf("acp-antigravity")).toEqual({ reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true });
     expect(harnessName("acp-antigravity")).toBe("Antigravity");
+    expect(harnessOf("acp-antigravity-acp")).toEqual({ reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true });
+    expect(harnessName("acp-antigravity-acp")).toBe("Antigravity");
     expect(harnessOf("antigravity-plus")).toEqual({ reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true });
     expect(harnessName("antigravity-plus")).toBe("Antigravity Provider +");
     expect(harnessOf("acp-cursor")).toEqual({ reader: "events", prices: null, cacheInInput: null, perCall: false });

@@ -21,8 +21,10 @@ const HARNESSES: Readonly<Record<string, Harness>> = {
   // bb-plugin-opencode2 runs OpenCode v2 itself and keeps the same database
   // (session_message / session_v2), which the opencode-db reader already reads.
   opencode2: { reader: "opencode-db", prices: null, cacheInInput: false, perCall: true },
-  // Both Antigravity providers run agy, which keeps one transcript per conversation on the host that ran it.
+  // Antigravity providers (built-in ACP, official ACP registry `antigravity-acp`, and Antigravity Provider +)
+  // all run agy, which keeps one transcript per conversation on the host that ran it.
   "acp-antigravity": { reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true },
+  "acp-antigravity-acp": { reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true },
   "antigravity-plus": { reader: "antigravity-log", prices: {}, cacheInInput: false, perCall: true },
   "acp-grok": { reader: "grok-usage", prices: GROK_PRICES, cacheInInput: true, perCall: false },
   codex: { reader: "events", prices: OPENAI_CODEX_PRICES, cacheInInput: true, perCall: true, separateChildCounters: true },
@@ -32,7 +34,7 @@ const HARNESSES: Readonly<Record<string, Harness>> = {
 
 const OTHER: Harness = { reader: "events", prices: null, cacheInInput: null, perCall: false };
 
-const NAMES: Readonly<Record<string, string>> = { pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", "acp-antigravity": "Antigravity", "antigravity-plus": "Antigravity Provider +", "acp-grok": "Grok Build", codex: "Codex", "claude-code": "Claude Code", "acp-kimi-code": "Kimi Code" };
+const NAMES: Readonly<Record<string, string>> = { pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", "acp-antigravity": "Antigravity", "acp-antigravity-acp": "Antigravity", "antigravity-plus": "Antigravity Provider +", "acp-grok": "Grok Build", codex: "Codex", "claude-code": "Claude Code", "acp-kimi-code": "Kimi Code" };
 
 /** A bb provider's name for people; one Burn does not know reads as its id. */
 export const harnessName = (providerId: string): string => (Object.hasOwn(NAMES, providerId) ? (NAMES[providerId] as string) : providerId);

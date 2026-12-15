@@ -36,7 +36,7 @@ export const hostContract = defineRpcContract({
             sessionIds: z.array(z.string().max(200)).max(32),
             since: z.number().nonnegative().optional(),
             parentSessionIds: z.array(z.string().max(200)).max(32).optional(),
-            /** The bb provider of an Antigravity thread, which names its models: `acp-antigravity` or `antigravity-plus`. */
+            /** The bb provider of an Antigravity thread, which names its models: `acp-antigravity`, `acp-antigravity-acp`, or `antigravity-plus`. */
             providerId: z.string().max(100).optional(),
             /** pi's session log as the thread's pi reported it, read before the folders the host knows. */
             sessionFile: z.string().max(SESSION_FILE_MAX).optional(),

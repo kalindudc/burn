@@ -592,6 +592,20 @@ describe("createReportSource", () => {
     expect(await s.cost(id(1))).toEqual([6]);
   });
 
+  it("asks the host for an ACP registry Antigravity thread (acp-antigravity-acp) via antigravity-log", async () => {
+    const s = setup({
+      [id(1)]: { host: A, provider: "acp-antigravity-acp", sessions: ["96780988-781a-4eb3-9856-3b88b49bf139"] },
+    });
+    s.costs[id(1)] = 4.25;
+    expect(await s.cost(id(1))).toEqual([4.25]);
+    expect(s.calls[0]?.input).toMatchObject({
+      harness: "antigravity",
+      threads: [{ threadId: id(1), providerId: "acp-antigravity-acp", sessionIds: ["96780988-781a-4eb3-9856-3b88b49bf139", id(1)] }],
+    });
+    expect(await s.source.harnessOf(id(1))).toMatchObject({ reader: "antigravity-log", cacheInInput: false, perCall: true });
+    await s.harness.lifecycle.dispose();
+  });
+
   it("asks for an Antigravity Provider + fork with its provider, creation time and parent's sessions", async () => {
     const fork = id(1);
     const parent = id(2);

@@ -134,7 +134,7 @@ interface FileState {
 export interface AntigravityOptions {
   /** Burn's price overrides, which take precedence over models.dev and the built-in list prices, like Claude and Codex. */
   prices?: PriceOverrides;
-  /** The bb provider that ran the thread, which names its models: `acp-antigravity` (default) or `antigravity-plus`. */
+  /** The bb provider that ran the thread, which names its models: `acp-antigravity` (default), `acp-antigravity-acp`, or `antigravity-plus`. */
   provider?: string;
   /** When a forked thread was created; steps before it were copied from the thread it was forked from. */
   since?: number;
@@ -348,7 +348,7 @@ function parseRow(raw: Record<string, unknown>): ParsedRow | null {
 
 /**
  * Reads Antigravity CLI (`agy`) session transcripts at `<brain>/<sessionId>/.system_generated/logs/transcript.jsonl`,
- * for both `acp-antigravity` and `antigravity-plus` threads. The brain is `dir` when given, else the one Antigravity
+ * for `acp-antigravity`, `acp-antigravity-acp`, and `antigravity-plus` threads. The brain is `dir` when given, else the one Antigravity
  * Provider + bound the conversation to, then the host's configured and default profiles (see `createBrainDirs`).
  * Prices tokens from Burn's `priceOverrides` first, then from opencode's cached `models.dev` catalog (stripping
  * effort suffixes such as `-high`), then from Burn's built-in `ANTIGRAVITY_PRICES`, or leaves tokens unpriced.

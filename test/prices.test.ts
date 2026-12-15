@@ -80,10 +80,11 @@ describe("listCost", () => {
   });
 });
 
-describe("GPT-6.2 pricing", () => {
+describe("GPT-6.2 and GPT-6.3 pricing", () => {
   it.each([
     ["gpt-6.2-sol", 2, 0.1, 2.5, 10],
     ["gpt-6.2-astra", 8, 0.4, 10, 40],
+    ["gpt-6.3-astra", 8, 0.4, 10, 40],
   ] as const)("prices %s at standard and long-context rates", (model, input, cacheRead, cacheWrite, output) => {
     const price = priceOf(OPENAI_CODEX_PRICES, model)!;
     expect(price).toMatchObject({ input, cacheRead, cacheWrite, output });

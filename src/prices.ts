@@ -121,6 +121,14 @@ export const OPENAI_CODEX_PRICES: PriceTable = {
     cacheWrite: 10,
     tiers: [{ inputTokensAbove: 272000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
   },
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+  "gpt-6.3-astra": {
+    input: 8,
+    output: 40,
+    cacheRead: 0.4,
+    cacheWrite: 10,
+    tiers: [{ inputTokensAbove: 272000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
+  },
   "gpt-6.1-sol": {
     input: 2,
     output: 10,

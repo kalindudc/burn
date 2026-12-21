@@ -105,6 +105,7 @@ describe("antigravity prompt and model helpers", () => {
     expect(stripEffortSuffix("gemini-4-neon-low")).toBe("gemini-4-neon");
     expect(stripEffortSuffix("gemini-4-hydrogen-xhigh")).toBe("gemini-4-hydrogen");
     expect(stripEffortSuffix("gemini-4-hydrogen-max")).toBe("gemini-4-hydrogen");
+    expect(stripEffortSuffix("gemini-helium-minimal")).toBe("gemini-helium");
     expect(stripEffortSuffix("gemini-4-argon")).toBe("gemini-4-argon");
   });
 

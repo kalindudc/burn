@@ -11,7 +11,7 @@ const CHUNK_BYTES = 1024 * 1024;
 const FILES_MAX = 1000;
 const CARRY_MAX_BYTES = 4 * 1024 * 1024;
 const PER_MILLION = 1_000_000;
-const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/;
+const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
 const PREFERRED_PROVIDERS = ["google", "anthropic", "openai", "opencode"] as const;
 
 type Env = Readonly<Record<string, string | undefined>>;

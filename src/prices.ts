@@ -137,7 +137,7 @@ export const OPENAI_CODEX_PRICES: PriceTable = {
   },
 };
 
-// Google's Gemini API Standard-tier list prices (read 2026-12-02), the models Antigravity serves:
+// Google's Gemini API Standard-tier list prices (read 2026-12-02; gemini-helium 2026-12-21), the models Antigravity serves:
 // https://aistudio.google.com/docs/pricing. Carbon and Argon left their $2/$10 introductory price on 2026-12-01.
 // Gemini bills no cache writes, only storage, which a transcript does not show.
 export const GOOGLE_GEMINI_PRICES: PriceTable = {
@@ -145,6 +145,7 @@ export const GOOGLE_GEMINI_PRICES: PriceTable = {
   "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
   "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
   "gemini-4-hydrogen": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+  "gemini-helium": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
   "gemini-3.8-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
   "gemini-3.5-flash": { input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 },
   "gemini-3.5-flash-lite": { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 },

@@ -98,12 +98,13 @@ describe("GPT-6.2 pricing", () => {
   });
 });
 
-describe("Gemini 4 pricing", () => {
+describe("Gemini 4 and Gemini Helium pricing", () => {
   it.each([
     ["gemini-4-carbon", 4, 0.2, 20],
     ["gemini-4-argon", 4, 0.2, 20],
     ["gemini-4-neon", 3, 0.15, 15],
     ["gemini-4-hydrogen", 1.5, 0.075, 7.5],
+    ["gemini-helium", 1.5, 0.075, 7.5],
   ] as const)("prices %s at Google's Standard rates", (model, input, cacheRead, output) => {
     const price = priceOf(GOOGLE_GEMINI_PRICES, model)!;
     expect(price).toMatchObject({ input, cacheRead, output, cacheWrite: 0 });

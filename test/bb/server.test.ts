@@ -46,6 +46,8 @@ type Options = {
   budgets?: Record<string, { budget: number; includeChildren?: boolean }>;
   /** Threads whose log the host reads from a folder it does not watch. */
   unwatched?: string[];
+  /** Threads whose log the host could only partly read. */
+  partial?: string[];
 };
 
 const LOG_MTIME = 1_700_000_000_000;
@@ -131,7 +133,7 @@ async function setup(opts: Options = {}) {
         reports: threads.map(({ threadId }) => {
           const entries = logs[threadId];
           return entries
-            ? { threadId, report: buildReport(entries as EntryLike[], null, { timeZone }), at: mtimes[threadId] ?? LOG_MTIME, ...(unwatched.has(threadId) ? { unwatched: true } : {}) }
+            ? { threadId, report: { ...buildReport(entries as EntryLike[], null, { timeZone }), ...(opts.partial?.includes(threadId) ? { coverage: "partial" as const } : {}) }, at: mtimes[threadId] ?? LOG_MTIME, ...(unwatched.has(threadId) ? { unwatched: true } : {}) }
             : { threadId, report: null, at: null, searched: ["/home/me/.bb/pi-bridge-sessions"] };
         }),
       };
@@ -673,6 +675,64 @@ describe("POST /usage", () => {
     await s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD }) });
     expect(await s.usage()).toMatchObject({ report: null, reportedAt: null, budget: null });
     for (const key of ["report", "budget", "log", "stopped"]) expect(await s.bb.storage.kv.get(`${key}:${THREAD}`), key).toBeUndefined();
+  });
+
+  it("keeps a removed thread's spend on the Spend page, without its title or prompts", async () => {
+    const stamped = <T extends { timestamp: string }>(entry: T): T => ({ ...entry, timestamp: new Date().toISOString() });
+    const s = await setup({ titles: { [THREAD]: "secret title" }, listed: [], logs: { [THREAD]: [stamped(user("secret prompt")), stamped(assistant(1))] } });
+    s.harness.sdk.stub("projects.list", async () => []);
+    await s.usage();
+    await s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD, projectId: "proj_1", providerId: "pi" }) });
+    const kept = await s.bb.storage.kv.get(`removed:${THREAD}`);
+    expect(kept).toMatchObject({ projectId: "proj_1", providerId: "pi", report: { turns: [], cost: { total: 1 } } });
+    expect(JSON.stringify(kept)).not.toContain("secret");
+    expect(await s.rpc("spend", { range: "today", projectId: null })).toMatchObject({
+      total: 1,
+      threads: [{ threadId: THREAD, title: "Removed thread", removed: true }],
+    });
+  });
+
+  it("keeps a removed thread's spend when it came from bb's usage events", async () => {
+    const s = await setup({ providers: { [THREAD]: "codex" }, listed: [] });
+    s.harness.sdk.stub("projects.list", async () => []);
+    await s.record(THREAD, requestEvent(THREAD, "secret prompt", "gpt-5.5"), usageEvent(THREAD, CODEX_1));
+    const { report } = await s.usage();
+    await s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD, projectId: "proj_1", providerId: "codex" }) });
+    const kept = await s.bb.storage.kv.get<{ report: UsageReport }>(`removed:${THREAD}`);
+    expect(kept?.report.cost.total).toBe(report.cost.total);
+    expect(kept?.report.cost.total).toBeGreaterThan(0);
+    expect(JSON.stringify(kept)).not.toContain("secret");
+  });
+
+  it("keeps the fuller figures when a restored thread is removed again after being partly read", async () => {
+    const s = await setup({ logs: { [THREAD]: [assistant(1)] }, listed: [] });
+    const removeIt = () => s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD }) });
+    await s.usage();
+    await removeIt();
+    s.logs[THREAD] = [assistant(0.5)];
+    await s.usage();
+    await removeIt();
+    expect(await s.bb.storage.kv.get(`removed:${THREAD}`)).toMatchObject({ report: { cost: { total: 1 }, series: [] } });
+  });
+
+  it("keeps a removed thread's partial pi figures, which are never saved as its log", async () => {
+    const s = await setup({ logs: { [THREAD]: [assistant(1)] }, listed: [], partial: [THREAD] });
+    await s.usage();
+    expect(await s.bb.storage.kv.get(`log:${THREAD}`)).toBeUndefined();
+    await s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD }) });
+    expect(await s.bb.storage.kv.get(`removed:${THREAD}`)).toMatchObject({ report: { cost: { total: 1 } } });
+  });
+
+  it("shows a restored thread Burn cannot read yet under its own row, with the kept figures", async () => {
+    const stamped = { ...assistant(1), timestamp: new Date().toISOString() };
+    const s = await setup({ logs: { [THREAD]: [stamped] } });
+    s.harness.sdk.stub("projects.list", async () => []);
+    await s.usage();
+    await s.harness.behavior.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: THREAD }) });
+    delete s.logs[THREAD];
+    const spend = await s.rpc<{ total: number; threads: { removed?: boolean }[] }>("spend", { range: "today", projectId: null });
+    expect(spend.total).toBe(1);
+    expect(spend.threads[0]).not.toHaveProperty("removed");
   });
 
   it("evicts the least recently updated thread from memory above 500 threads", async () => {

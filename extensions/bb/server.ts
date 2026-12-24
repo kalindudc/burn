@@ -13,11 +13,12 @@ import { createThreadDirectory, type ThreadRow } from "./directory.js";
 import { BUDGET_PREFIX, budgetKey, logKey, REPORT_PREFIX, reportKey, SETTINGS_COPY_KEY, stoppedKey } from "./keys.js";
 import { alertEvents, alertFor } from "./notify.js";
 import { discountsOf } from "./prefs.js";
+import { createRemovedSpend, fullest } from "./removed.js";
 import { type Stored, storedSchema, usageEnvelopeSchema } from "./schema.js";
 import { createReportSource } from "./sources.js";
 import { withOwnedThreads, spawnedTurnCost } from "./family.js";
 import { coalesce } from "./coalesce.js";
-import { checkDailyBudget, createSpendHandlers, type SpendDeps } from "./spend/server.js";
+import { checkDailyBudget, createSpendHandlers, type Entry as SpendEntry, type SpendDeps } from "./spend/server.js";
 import { ensureUsageSecret, sameToken, usageToken } from "./usage-auth.js";
 
 export { rpcContract } from "./contract.js";
@@ -403,11 +404,22 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return (await bb.storage.kv.list(REPORT_PREFIX)).map((key) => key.slice(REPORT_PREFIX.length));
   }
 
-  /** Reports of every thread that may have spent since `since`: active since then, or running now. */
-  async function threadReports(since: number, prices: "settings" | "list" = "settings"): Promise<{ entries: { threadId: string; report: UsageReport }[]; reading: number }> {
+  const removed = createRemovedSpend(bb);
+
+  /** Reports of every thread that may have spent since `since`: active since then, or running now, or since removed. */
+  async function threadReports(since: number, prices: "settings" | "list" = "settings"): Promise<{ entries: SpendEntry[]; reading: number }> {
     const ids = await threadsWhere((t) => t.updatedAt >= since || RUNNING.has(t.status));
     const resolved = await resolveMany(ids, undefined, prices);
-    return { entries: reportsIn(resolved, ids).map(({ id, report }) => ({ threadId: id, report })), reading: source.reading(ids) };
+    const entries: SpendEntry[] = reportsIn(resolved, ids).map(({ id, report }) => ({ threadId: id, report }));
+    const discounts = prices === "list" ? NO_DISCOUNTS : discountsOf(await settings.get());
+    const live = new Set((await directory.all().catch(() => [])).map((t) => t.id));
+    for (const [threadId, { report, ...thread }] of await removed.all()) {
+      // A thread restored from cold storage answers for itself again. Until Burn can read it, its kept
+      // figures stand in, under its own title.
+      if (resolved.has(threadId) || report.updatedAt < since) continue;
+      entries.push({ threadId, report: applyDiscounts(report, discounts), ...(live.has(threadId) ? {} : { removed: thread }) });
+    }
+    return { entries, reading: source.reading(ids) };
   }
 
   async function ownBudget(threadId: string): Promise<BudgetRecord> {
@@ -1196,6 +1208,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.events.on("thread.deleted", async ({ thread }) => {
     familyGeneration++;
     directory.refresh();
+    try {
+      // Before anything is forgotten: what the thread spent stays in the Spend page's totals.
+      const report = fullest(await source.kept(thread.id, thread.providerId), (await load(thread.id))?.report);
+      if (report) await removed.keep(thread.id, thread, report);
+    } catch (err) {
+      // The thread is still erased below: its prompts should not outlive it.
+      bb.log.warn(`keeping the spend of removed thread ${thread.id} failed: ${message(err)}`);
+    }
     reports.delete(thread.id);
     titles.delete(thread.id);
     observed.delete(thread.id);

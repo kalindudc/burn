@@ -17,3 +17,7 @@ export const SPEND_PANELS_KEY = "spend-panels";
 
 /** Burn's own copy of its settings, which bb's settings store does not survive a plugin removal: `Record<setting, value>`. */
 export const SETTINGS_COPY_KEY = "settings-copy";
+
+/** The figures of a thread bb no longer has: `Removed` from removed.ts. */
+export const REMOVED_PREFIX = "removed:";
+export const removedKey = (threadId: string): string => `${REMOVED_PREFIX}${threadId}`;

@@ -10,6 +10,7 @@ import { HOST_BATCH, hostContract, hostSignals, type HostHarness } from "./host/
 import { createHostWatch } from "./hosts.js";
 import { sessionStem } from "./host/pi-sessions.js";
 import { logKey } from "./keys.js";
+import { fullest } from "./removed.js";
 import { usageReportSchema } from "./schema.js";
 
 const FACTS_TTL_MS = 5 * 60_000;
@@ -87,6 +88,8 @@ export interface ReportSource {
   harnessOf(threadId: string): Promise<Harness | null>;
   /** Drop held reports after a price change, so the next read prices them again. */
   reprice(): void;
+  /** The last figures Burn read for a thread, from its own storage; bb may no longer have the thread. */
+  kept(threadId: string, providerId: string): Promise<UsageReport | null>;
   forget(threadId: string): Promise<void>;
   /** Stop the retry timers when the plugin unloads. */
   dispose(): void;
@@ -960,6 +963,11 @@ export function createReportSource(
       reports.clear();
       // The KV log copy keeps the prices it was read with; a repriced host read has the same `at`, so save would skip it.
       saved.clear();
+    },
+    async kept(threadId, providerId) {
+      const saved = (await lastKept(threadId))?.report ?? (await events.kept(threadId, providerId));
+      // A partial pi report is only held in memory, so it can be fuller than the saved one.
+      return fullest(reports.get(threadId)?.got?.report, saved);
     },
     async forget(threadId) {
       for (const timers of [retryTimers, hostTimers]) {

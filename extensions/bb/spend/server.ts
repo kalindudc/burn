@@ -56,7 +56,11 @@ interface ThreadMeta {
 export interface Entry {
   threadId: string;
   report: UsageReport;
+  /** Set for a thread bb no longer has, so Burn cannot ask bb about it. */
+  removed?: { projectId: string; providerId: string };
 }
+
+const REMOVED_TITLE = "Removed thread";
 
 interface Counted extends Entry {
   meta: ThreadMeta;
@@ -372,7 +376,7 @@ export function createSpendHandlers(deps: SpendDeps): {
         : { entries: await readReports(bb), reading: 0 };
       // Budgets apply to the discounted figures, so a list-price answer leaves them out rather than compare the two.
       const [metas, names, dailyBudget] = await Promise.all([
-        threadMeta(entries.map((e) => e.threadId)),
+        threadMeta(entries.flatMap((e) => (e.removed ? [] : [e.threadId]))),
         entries.length > 0 ? projectNames() : new Map<string, string>(),
         listPrice ? null : deps.dailyBudget(),
       ]);
@@ -383,7 +387,7 @@ export function createSpendHandlers(deps: SpendDeps): {
       let previousTokens = 0;
       let reportedThreads = 0;
       for (const entry of entries) {
-        const meta = metas.get(entry.threadId);
+        const meta = entry.removed ? { title: REMOVED_TITLE, childCount: 0, ...entry.removed } : metas.get(entry.threadId);
         if (!meta) continue;
         reportedThreads++;
         const name = names.get(meta.projectId);
@@ -404,8 +408,8 @@ export function createSpendHandlers(deps: SpendDeps): {
       const sums = sumRange(counted, dayList, tz);
       const { days, models } = chartOf(sums, dayList, metric);
 
-      const budgets = listPrice ? counted.map(() => null) : await Promise.all(counted.map((row) => deps.budgetOf(row.threadId, row.report)));
-      const budgetCosts = !listPrice && deps.budgetCosts ? await deps.budgetCosts(counted) : new Map<string, number>();
+      const budgets = listPrice ? counted.map(() => null) : await Promise.all(counted.map((row) => (row.removed ? null : deps.budgetOf(row.threadId, row.report))));
+      const budgetCosts = !listPrice && deps.budgetCosts ? await deps.budgetCosts(counted.filter((row) => !row.removed)) : new Map<string, number>();
       const overBudgetCount = counted.filter((row, i) => budgetState(budgetCosts.get(row.threadId) ?? row.report.cost.total, budgets[i]) === "over").length;
 
       const byProject = new Map<string, Usage>();
@@ -449,6 +453,7 @@ export function createSpendHandlers(deps: SpendDeps): {
         budget,
         running: row.report.running,
         estimated: row.report.estimated,
+        ...(row.removed ? { removed: true } : {}),
       }));
 
       const totals = emptyUsage();

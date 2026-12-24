@@ -595,16 +595,20 @@ function ThreadTable({ data, hide }: { data: SpendOutput; hide: ReactNode }) {
               <tr
                 key={t.threadId}
                 data-testid="spend-thread"
-                onClick={() => navigate.toThread(t.threadId)}
-                className="cursor-pointer border-t border-border hover:bg-state-hover"
+                onClick={t.removed ? undefined : () => navigate.toThread(t.threadId)}
+                className={t.removed ? "border-t border-border" : "cursor-pointer border-t border-border hover:bg-state-hover"}
               >
                 <td className="w-full max-w-0 px-3 py-2">
-                  <button
-                    type="button"
-                    className="block max-w-full truncate rounded-sm text-left text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {t.title}
-                  </button>
+                  {t.removed ? (
+                    <span className="block max-w-full truncate text-[13px] text-foreground">{t.title}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="block max-w-full truncate rounded-sm text-left text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {t.title}
+                    </button>
+                  )}
                   {detail.length > 0 ? <div className="truncate text-[11px] text-muted-foreground">{detail.join(" · ")}</div> : null}
                 </td>
                 <td className="px-2 py-2 text-right tabular-nums">{t.calls.toLocaleString("en-US")}</td>

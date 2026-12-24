@@ -21,6 +21,8 @@ const MIGRATIONS = [
 export interface EventReader {
   /** The thread's report from the usage bb recorded; null until it has used a model. `at` is when it last changed. */
   reportOf(threadId: string, providerId: string): Promise<{ report: UsageReport; at: number } | null>;
+  /** The report from what Burn already stored, without asking bb. */
+  kept(threadId: string, providerId: string): UsageReport | null;
   /** Read the thread again the next time it is asked for. */
   invalidate(threadId: string): void;
   /** Rebuild every held report, as after a price change. */
@@ -210,6 +212,9 @@ export function createEventReader(
       }
       if (!got?.report) return null;
       return { report: got.report, at: got.ledger.state.at ?? got.report.updatedAt };
+    },
+    kept(threadId, providerId) {
+      return (held.get(threadId) ?? load(threadId, providerId, opts.overrides?.() ?? {})).report;
     },
     invalidate(threadId) {
       inFlight.delete(threadId);

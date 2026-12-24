@@ -382,6 +382,14 @@ describe("Spend page", () => {
     expect(slot.inspection.navigateCalls).toEqual([{ method: "toThread", threadId: "thr_aaaaaa02" }]);
   });
 
+  it("does not open a removed thread", async () => {
+    const [row] = output().threads;
+    const slot = render(backend((input) => output(input.range, { threads: [{ ...row!, title: "Removed thread", removed: true }] })));
+    fireEvent.click(await slot.findByText("Removed thread"));
+    expect(slot.queryByRole("button", { name: "Removed thread" })).toBeNull();
+    expect(slot.inspection.navigateCalls).toEqual([]);
+  });
+
   it("asks again for another range and project", async () => {
     const server = backend((input) => output(input.range));
     const slot = render(server);

@@ -86,6 +86,8 @@ export const spendOutputSchema = z.object({
       budget: amount.nullable(),
       running: z.boolean(),
       estimated: z.boolean(),
+      /** bb no longer has the thread, so there is nothing to open. */
+      removed: z.boolean().optional(),
     }),
   ),
   projects: z.array(z.object({ projectId: z.string().nullable(), name: z.string(), ...usage })),

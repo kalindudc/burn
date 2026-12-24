@@ -52,6 +52,8 @@ Under the cost cards, a **With discounts or List price** switch shows while a di
 
 Burn remembers the range, the measure, the project, Local or UTC and the price switch on this device, so the page opens as you left it. Opening the page always shows the newest days. How far back you can look depends on each thread: it keeps its last 60 days with use, and its last 744 hours with use for Activity by hour, so a long-lived thread's oldest days drop out.
 
+bb removes a thread when you delete it, and when thread retention moves it to cold storage. The page keeps counting what such a thread spent, in a row titled **Removed thread** that cannot be opened, and the daily budget counts it too. Burn drops the title and prompts and keeps the figures: the thread and project ids, the harness, the models, tokens, cost and when the calls happened. They stay until Burn is removed. Only what Burn had read by the time of removal is counted, so a thread removed while Burn was not running can be missing.
+
 The panels:
 
 - In **Day** with **Cost** selected, **Spend over time** charts cumulative spend for the selected date and project using hourly records. The by-model bar stays available. Burn calls out missing hourly detail and omits the daily budget guide when the selected scope or the hourly figures do not match the daily budget total.

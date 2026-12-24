@@ -80,6 +80,15 @@ describe("listCost", () => {
   });
 });
 
+describe("Claude 5.6 pricing", () => {
+  it.each([
+    ["claude-opus-5-6", 4, 0.2, 5, 20],
+    ["claude-sonnet-5-6", 2, 0.1, 2.5, 10],
+  ] as const)("prices %s at Anthropic's list rates", (model, input, cacheRead, cacheWrite, output) => {
+    expect(priceOf(ANTHROPIC_PRICES, `${model}[1m]`)).toEqual({ input, cacheRead, cacheWrite, output });
+  });
+});
+
 describe("GPT-6.2 pricing", () => {
   it.each([
     ["gpt-6.2-sol", 2, 0.1, 2.5, 10],
